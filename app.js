@@ -70,11 +70,14 @@ function healCats() {
 
 function save() {
   try {
-    localStorage.setItem(K.items, JSON.stringify(S.items));
-    localStorage.setItem(K.cats, JSON.stringify(S.cats));
-    localStorage.setItem(K.pinned, JSON.stringify(S.pinned));
+    // in synced mode the list lives in the Google Sheet; only display settings stay on the device
+    if (!SYNC.on) {
+      localStorage.setItem(K.items, JSON.stringify(S.items));
+      localStorage.setItem(K.cats, JSON.stringify(S.cats));
+      localStorage.setItem(K.pinned, JSON.stringify(S.pinned));
+      localStorage.setItem(K.pack, JSON.stringify(S.pack));
+    }
     localStorage.setItem(K.collapsed, JSON.stringify(S.collapsed));
-    localStorage.setItem(K.pack, JSON.stringify(S.pack));
     localStorage.setItem(K.prefs, JSON.stringify(S.prefs));
   } catch {
     toast(t('save_fail'));
@@ -93,7 +96,7 @@ const collator = () => new Intl.Collator(S.lang === 'he' ? 'he' : 'en', { numeri
 const sameName = (a, b) => a.trim().toLocaleLowerCase() === b.trim().toLocaleLowerCase();
 function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
 function buzz(ms = 8) { try { navigator.vibrate && navigator.vibrate(ms); } catch {} }
-function newId() { return Math.max(Date.now(), ...S.items.map(i => i.id + 1)); }
+function newId() { return Math.max(Date.now(), ...S.items.filter(i => typeof i.id === 'number').map(i => i.id + 1)); }
 
 function stats() {
   const total = S.items.length;
@@ -158,7 +161,7 @@ function renderHero() {
       </ul>
       <div class="hero-actions">
         <button class="btn btn-primary" data-action="add">+ ${t('add_first')}</button>
-        <button class="btn btn-soft" data-action="starter">✨ ${t('starter')}</button>
+        ${SYNC.on ? '' : `<button class="btn btn-soft" data-action="starter">✨ ${t('starter')}</button>`}
       </div>
     </div>`;
     return;
@@ -211,7 +214,7 @@ function filtered() {
 }
 
 function dayAgo() {
-  const d = S.prefs.lastDay;
+  const d = SYNC.on ? SYNC.lastDay : S.prefs.lastDay;
   if (!d) return '';
   const days = Math.round((new Date().setHours(0, 0, 0, 0) - new Date(d).setHours(0, 0, 0, 0)) / 864e5);
   return days <= 0 ? t('day_today') : t('day_ago', days);
@@ -238,7 +241,8 @@ function quietHTML(it) {
 function itemHTML(it) {
   const st = status(it), n = need(it);
   const pct = Math.min(100, Math.round(it.qty / it.target * 100));
-  return `<div class="item s-${st}" data-id="${it.id}">
+  const pend = SYNC.on && syncPendingKeys().has(String(it.id)) ? ' pending' : '';
+  return `<div class="item s-${st}${pend}" data-id="${esc(it.id)}">
     <button class="item-main" data-action="edit" data-id="${it.id}">
       <span class="item-name">${esc(it.name)}</span>
       <span class="item-meta">
@@ -338,6 +342,7 @@ function changeQty(id, d) {
   const it = byId(id); if (!it) return;
   const v = Math.max(0, it.qty + d);
   if (v === it.qty) return;
+  if (SYNC.on) { buzz(); syncQty(id, d); return; }
   it.qty = v; buzz(); save(); patchItem(id);
   if (d > 0 && it.qty === it.target) {
     const el = document.querySelector(`.item[data-id="${id}"]`);
@@ -346,6 +351,15 @@ function changeQty(id, d) {
 }
 
 function dayPass() {
+  if (SYNC.on) {
+    const before = new Map(S.items.map(i => [i.id, i.qty]));
+    const ops = syncWrite([newOp('day.pass')]);
+    if (!ops) return;
+    buzz(15);
+    const changed = S.items.filter(i => before.get(i.id) > i.qty).map(i => `${i.name} −${before.get(i.id) - i.qty}`);
+    toast(changed.length ? t('day_done', changed.length) + ': ' + changed.join(', ') : t('day_none'), () => syncUndo(ops[0]));
+    return;
+  }
   const snap = S.items.map(i => ({ id: i.id, qty: i.qty, useAcc: i.useAcc }));
   const prevDay = S.prefs.lastDay;
   const changed = [];
@@ -369,6 +383,13 @@ function dayPass() {
 
 function setFixed(id, have) {
   const it = byId(id); if (!it) return;
+  if (SYNC.on) {
+    const ops = syncWrite([newOp('qty.set', id, { qty: have ? it.target : 0, base: it.qty })]);
+    if (!ops) return;
+    buzz(); flashItem(id);
+    if (!have) toast(t('fixed_marked', it.name), () => syncUndo(ops[0]));
+    return;
+  }
   const prev = it.qty;
   it.qty = have ? it.target : 0;
   buzz(); save(); renderInv();
@@ -384,10 +405,17 @@ function startQtyEdit(btn, id) {
   const inp = document.createElement('input');
   inp.type = 'number'; inp.inputMode = 'numeric'; inp.min = '0'; inp.className = 'step-input'; inp.value = it.qty;
   btn.replaceWith(inp); inp.focus(); inp.select();
+  const seen = it.qty;   // the count the user was looking at: the sheet rejects the edit if it changed meanwhile
   let done = false;
   const commit = ok => {
     if (done) return; done = true;
     const v = parseInt(inp.value, 10);
+    if (SYNC.on) {
+      inp.blur();
+      if (ok && !isNaN(v) && v >= 0 && v !== seen) syncWrite([newOp('qty.set', id, { qty: v, base: seen })], id);
+      else patchItem(id);
+      return;
+    }
     if (ok && !isNaN(v) && v >= 0) { it.qty = v; save(); }
     patchItem(id);
   };
@@ -420,7 +448,8 @@ function packItemHTML(it, done, kind) {
     ? (n ? `<span class="pill pill-need">${t('bring_n', n)}</span>` : '')
     : (n ? `<span class="pill pill-need">${t('need', n)}</span>` : it.target > 1 ? `<span class="pill">×${it.target}</span>` : '');
   const sub = it.note ? esc(it.note) : '';  // category is already the section header
-  return `<button class="pack-item${done ? ' done' : ''} k-${kind}" data-action="pack-toggle" data-id="${it.id}" aria-pressed="${done}">
+  const pend = SYNC.on && syncPendingKeys().has(String(it.id)) ? ' pending' : '';
+  return `<button class="pack-item${done ? ' done' : ''}${pend} k-${kind}" data-action="pack-toggle" data-id="${esc(it.id)}" aria-pressed="${done}">
     <span class="check" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span>
     <span class="pi-main"><span class="pi-name">${esc(it.name)}</span>${sub ? `<span class="pi-sub">${sub}</span>` : ''}</span>
     ${pill}
@@ -474,6 +503,12 @@ function renderPack() {
 
 function packToggle(id) {
   const it = byId(id); if (!it) return;
+  if (SYNC.on) {
+    // checking and unchecking are their own ops; a tick may also fill the count (see ops.js)
+    const done = S.pack.done.includes(id);
+    if (syncWrite([newOp(done ? 'pack.uncheck' : 'pack.check', id, done ? {} : { fill: true })]) && !done) buzz(12);
+    return;
+  }
   const done = new Set(S.pack.done);
   if (done.has(id)) {
     done.delete(id);
@@ -492,6 +527,11 @@ function packToggle(id) {
 }
 
 function packReset() {
+  if (SYNC.on) {
+    const ops = syncWrite([newOp('pack.reset')]);
+    if (ops) toast(t('pack_reset_done'), () => syncUndo(ops[0]));
+    return;
+  }
   const snap = JSON.parse(JSON.stringify(S.pack));
   S.pack = { done: [], prev: {} };
   save(); renderPack();
@@ -583,25 +623,27 @@ function renderSettings() {
     <p class="hint">${t('cats_hint')}</p>
   </div>
 
+  ${syncSettingsHTML()}
+
   <div class="card">
     <h3 class="card-title">${t('set_data')}</h3>
     <div class="backup-note${stale && S.items.length ? ' warn' : ''}">${stale && S.items.length ? '⚠️ ' : '💾 '}${backup}</div>
     <div class="btn-grid">
       <button class="btn btn-soft" data-action="export">📤 ${t('export')}</button>
-      <button class="btn btn-soft" data-action="import">📥 ${t('import')}</button>
+      ${SYNC.on ? '' : `<button class="btn btn-soft" data-action="import">📥 ${t('import')}</button>`}
       <button class="btn btn-soft" data-action="copy-text">📋 ${t('copy_text')}</button>
-      <button class="btn btn-soft" data-action="starter">✨ ${t('starter')}</button>
+      ${SYNC.on ? '' : `<button class="btn btn-soft" data-action="starter">✨ ${t('starter')}</button>`}
     </div>
   </div>
 
-  <div class="card card-danger">
+  ${SYNC.on ? '' : `<div class="card card-danger">
     <h3 class="card-title">${t('set_danger')}</h3>
     <div class="btn-grid">
       <button class="btn btn-danger-ghost" data-action="reset-qty">🔄 ${t('reset_qty')}</button>
       <button class="btn btn-danger-ghost" data-action="wipe">🗑 ${t('wipe')}</button>
     </div>
-  </div>
-  <p class="about">${t('about')}</p>`;
+  </div>`}
+  <p class="about">${SYNC.on ? t('sync_about') : t('about')}</p>`;
 }
 
 function renameCat(btn, oldName) {
@@ -614,7 +656,9 @@ function renameCat(btn, oldName) {
     const v = inp.value.trim();
     if (ok && v && v !== oldName) {
       if (S.cats.includes(v)) { toast(t('cat_exists')); }
-      else {
+      else if (SYNC.on) {
+        if (syncWrite([newOp('cat.rename', '', { from: oldName, to: v })]) && S.filter.cat === oldName) S.filter.cat = v;
+      } else {
         const swap = arr => arr.map(c => c === oldName ? v : c);
         S.cats = swap(S.cats); S.pinned = swap(S.pinned); S.collapsed = swap(S.collapsed);
         S.items.forEach(i => { if (i.cat === oldName) i.cat = v; });
@@ -635,6 +679,10 @@ async function deleteCat(c) {
   const n = S.items.filter(i => i.cat === c).length;
   const ok = await confirmDialog(t('cat_del_c', c), n ? t('cat_del_s', n) : '', t('delete'));
   if (!ok) return;
+  if (SYNC.on) {
+    if (syncWrite([newOp('cat.delete', '', { name: c })]) && S.filter.cat === c) S.filter.cat = '';
+    return;
+  }
   S.cats = S.cats.filter(x => x !== c);
   S.pinned = S.pinned.filter(x => x !== c);
   S.collapsed = S.collapsed.filter(x => x !== c);
@@ -702,6 +750,7 @@ function fillForm(id) {
     cat: it ? it.cat : defCat,
     loc: it ? it.location : (S.filter.loc || last.loc || ''),
     kind: it ? it.kind : 'count',
+    orig: it ? { ...it } : null,   // base values for synced edits
   };
   $('#fUseN').value = it ? it.useN : 1;
   $('#fUseEvery').value = it ? it.useEvery : 1;
@@ -798,6 +847,25 @@ function submitForm(more) {
   const useN = Math.max(1, parseInt($('#fUseN').value, 10) || 1);
   const useEvery = Math.max(1, parseInt($('#fUseEvery').value, 10) || 1);
   last.cat = form.cat; last.loc = form.loc;
+  if (SYNC.on && form.mode === 'edit') {
+    // only the fields that changed are sent, each with the value the form opened with
+    const o = form.orig;
+    const nu = { name, target, cat: form.cat, location: form.loc, note, kind, useN, useEvery };
+    const set = {}, base = {};
+    BaseOps.EDIT_FIELDS.forEach(k => { if (nu[k] !== o[k]) { set[k] = nu[k]; base[k] = o[k]; } });
+    const ops = [];
+    if (Object.keys(set).length) ops.push(newOp('item.set', o.id, { set, base }));
+    if (qty !== o.qty) ops.push(newOp('qty.set', o.id, { qty, base: o.qty }));
+    if (ops.length && !syncWrite(ops)) return;
+    closeOverlay('itemSheet'); flashItem(o.id);
+    return;
+  }
+  if (SYNC.on) {
+    const id = newId();
+    if (!syncWrite([newOp('item.add', id, { name, target, qty, cat: form.cat, location: form.loc, note, kind, useN, useEvery })])) return;
+    afterAdd(id, name, more);
+    return;
+  }
   if (form.mode === 'edit') {
     const it = byId(form.id); if (!it) return;
     Object.assign(it, { name, target, qty, cat: form.cat, location: form.loc, note, kind, useN, useEvery });
@@ -807,6 +875,11 @@ function submitForm(more) {
   const it = { id: newId(), name, target, qty, cat: form.cat, location: form.loc, note, kind, useN, useEvery, useAcc: 0 };
   S.items.push(it);
   save(); renderAll();
+  afterAdd(it.id, name, more);
+}
+
+function afterAdd(id, name, more) {
+  const nameEl = $('#fName');
   if (more) {
     nameEl.value = ''; $('#fNote').value = ''; $('#fTarget').value = 1; $('#fQty').value = 0;
     $('#dupHint').hidden = true; renderQtyHint();
@@ -815,12 +888,21 @@ function submitForm(more) {
   } else {
     closeOverlay('itemSheet');
     if (S.view !== 'inv') setView('inv');
-    flashItem(it.id);
+    flashItem(id);
     toast(t('added', name));
   }
 }
 
 function deleteItem(id) {
+  if (SYNC.on) {
+    const it = byId(id); if (!it) return;
+    const rev = form && form.orig && form.orig.id === id ? form.orig.rev : it.rev;
+    const ops = syncWrite([newOp('item.delete', id, { rev })]);
+    if (!ops) return;
+    closeOverlay('itemSheet');
+    toast(t('deleted', it.name), () => syncUndo(ops[0]));
+    return;
+  }
   const idx = S.items.findIndex(i => i.id === id); if (idx < 0) return;
   const [it] = S.items.splice(idx, 1);
   const packSnap = JSON.parse(JSON.stringify(S.pack));
@@ -858,16 +940,24 @@ window.addEventListener('popstate', () => {
 });
 
 let confirmCb = null;
-function confirmDialog(msg, sub, okLabel) {
+function confirmDialog(msg, sub, okLabel, noLabel) {
   return new Promise(resolve => {
     confirmCb = resolve;
     $('#confirmMsg').textContent = msg;
     $('#confirmSub').textContent = sub || '';
     $('#confirmYes').textContent = okLabel || t('confirm');
-    $('#confirmNo').textContent = t('cancel');
+    $('#confirmYes').classList.replace('btn-primary', 'btn-danger');
+    $('#confirmNo').hidden = false;
+    $('#confirmNo').textContent = noLabel || t('cancel');
     openOverlay('confirm');
     setTimeout(() => $('#confirmNo').focus(), 50);
   });
+}
+function noticeDialog(msg, sub) {
+  const p = confirmDialog(msg, sub, t('ok'));
+  $('#confirmNo').hidden = true;
+  $('#confirmYes').classList.replace('btn-danger', 'btn-primary');
+  return p;
 }
 function confirmDone(v) {
   hideOverlay('confirm');
@@ -1064,6 +1154,7 @@ const ACTIONS = {
   'set-sort': el => { S.prefs.sort = el.dataset.v; save(); renderSettings(); },
   'cat-pin': el => {
     const c = el.dataset.v, i = S.pinned.indexOf(c);
+    if (SYNC.on) { syncWrite([newOp('cat.pin', '', { name: c, pinned: i < 0 })]); return; }
     if (i >= 0) S.pinned.splice(i, 1); else S.pinned.push(c);
     save(); renderSettings();
   },
@@ -1075,12 +1166,25 @@ const ACTIONS = {
   'starter': () => addStarter(),
   'reset-qty': () => resetQty(),
   'wipe': () => wipeAll(),
+  'sync-connect': () => syncConnect(),
+  'sync-create': () => syncCreate(),
+  'sync-pick': () => syncPick(),
+  'sync-off': () => syncDisconnect(),
 };
+
+// Actions that change the shared list. In synced mode they need reception (and open Google sign-in
+// from the tap if needed); the bulk ones below are local-only and disabled while synced.
+const MUTATING = new Set(['inc', 'dec', 'qty-input', 'day-pass', 'fixed-missing', 'fixed-have', 'pack-toggle', 'pack-reset',
+  'f-save', 'f-delete', 'f-newcat-ok', 'cat-pin', 'cat-rename', 'cat-del', 'starter', 'reset-qty', 'wipe', 'import']);
+const LOCAL_ONLY = new Set(['starter', 'reset-qty', 'wipe', 'import']);
 
 function addCatFromForm() {
   const v = $('#fNewCat').value.trim();
   if (!v) { $('#fNewCat').focus(); return; }
-  if (!S.cats.includes(v)) { S.cats.push(v); save(); }
+  if (!S.cats.includes(v)) {
+    if (SYNC.on) { if (!syncWrite([newOp('cat.add', '', { name: v })])) return; }
+    else { S.cats.push(v); save(); }
+  }
   form.cat = v; $('#fNewCat').value = ''; $('#fNewCatRow').hidden = true;
   renderFormCats();
 }
@@ -1089,8 +1193,15 @@ function bindEvents() {
   document.addEventListener('click', e => {
     const el = e.target.closest('[data-action]');
     if (!el || el.disabled) return;
-    const fn = ACTIONS[el.dataset.action]; if (!fn) return;
-    const id = el.dataset.id != null ? Number(el.dataset.id) : null;
+    const action = el.dataset.action;
+    const fn = ACTIONS[action]; if (!fn) return;
+    // ids are numbers for items made in the app, strings for some made elsewhere (e.g. by Instinct)
+    const raw = el.dataset.id;
+    const id = raw == null ? null : (S.items.find(i => String(i.id) === raw) || { id: raw }).id;
+    if (SYNC.on && MUTATING.has(action)) {
+      if (LOCAL_ONLY.has(action)) { toast(t('sync_local_only')); return; }
+      if (!syncPrepare()) return;
+    }
     fn(el, id, e);
   });
 
@@ -1115,11 +1226,17 @@ function bindEvents() {
     if (e.target.id === 'importFile') { const f = e.target.files[0]; if (f) importData(f); e.target.value = ''; }
   });
   document.addEventListener('submit', e => {
+    if (e.target.dataset.form === 'sync-cfg') {
+      e.preventDefault();
+      if (syncSaveCreds($('#syncClientId').value, $('#syncApiKey').value)) renderSettings();
+      return;
+    }
     if (e.target.dataset.form !== 'add-cat') return;
     e.preventDefault();
     const inp = $('#newCat'), v = inp.value.trim();
     if (!v) return;
     if (S.cats.includes(v)) { toast(t('cat_exists')); return; }
+    if (SYNC.on) { if (syncWrite([newOp('cat.add', '', { name: v })])) $('#newCat').focus(); return; }
     S.cats.push(v); save(); renderSettings(); $('#newCat').focus();
   });
 
@@ -1131,7 +1248,11 @@ function bindEvents() {
 
   matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', applyTheme);
   // keep multiple open tabs in sync
-  window.addEventListener('storage', e => { if (e.key && e.key.startsWith('base-inv')) { load(); renderAll(); } });
+  window.addEventListener('storage', e => {
+    if (!e.key || !e.key.startsWith('base-inv') || SYNC.on) return;
+    load(); renderAll();
+  });
+  syncBindEvents();
 }
 
 // ── I18N ──────────────────────────────────────────────────────────────────────
@@ -1273,7 +1394,7 @@ const STRINGS = {
 };
 
 function t(key, ...args) {
-  const v = STRINGS[S.lang][key] ?? STRINGS.he[key] ?? key;
+  const v = STRINGS[S.lang][key] ?? SYNC_STRINGS[S.lang][key] ?? STRINGS.he[key] ?? SYNC_STRINGS.he[key] ?? key;
   return typeof v === 'function' ? v(...args) : v;
 }
 
@@ -1309,10 +1430,12 @@ let restoredFromHash = false;
 // ── INIT ──────────────────────────────────────────────────────────────────────
 try { restoreFromHash(); } catch {}
 load();
+syncInit();
 applyTheme();
 applyLang();
 bindEvents();
 setView(S.view);
+renderSyncBar();
 if (restoredFromHash) toast(t('imported', S.items.length));
 
 if ('serviceWorker' in navigator && location.protocol === 'https:') {

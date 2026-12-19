@@ -48,6 +48,24 @@ The app never uses a client secret and never stores your sign-in token.
 3. Either way, a backup JSON file downloads first, and the list on the device is kept (not merged) as a fallback.
 4. Google will warn that the app "hasn't been verified". That's expected for your own app in Testing mode → *Continue*.
 
+## 6½. Privacy browsers (IronFox, Brave, Firefox with uBlock Origin)
+These browsers often block Google's sign-in script. When that happens, the app's Settings card shows
+"⛔ Your browser is blocking Google sign-in". Fix it for this site only:
+
+1. **uBlock Origin** (built into IronFox). Pick one:
+   - Easiest: open the app → browser menu ⋮ → Extensions → uBlock Origin → tap the big **power button** so it turns grey for this site → reload.
+   - Narrower: uBlock Origin → Dashboard → **My filters**, add these two lines → Apply changes:
+     ```
+     @@||accounts.google.com/gsi/client^$script,domain=arcdemonx.github.io
+     @@||apis.google.com/js/api.js^$script,domain=arcdemonx.github.io
+     ```
+2. **Enhanced Tracking Protection:** tap the shield/lock icon in the address bar → turn protection **off for this site**.
+3. Reload the app. Settings should now show "✅ Google sign-in is ready".
+4. **Pop-ups:** sign-in opens a small Google window. If the app says the browser blocked it, allow pop-ups for the site when the browser asks.
+5. **Delete data on quit:** if IronFox is set to delete cookies and site data when you close it, the app forgets your Client ID, API key and last synced list every time,
+   and Google asks for your password on each sign-in. Add an exception for `arcdemonx.github.io` and `accounts.google.com`, or turn that setting off.
+6. Use **New sheet from my list**, not *Existing sheet*. The file picker is an embedded Google page that strict cookie isolation can break.
+
 ## 7. Give your assistant access
 Your assistant reads and writes the sheet through its own Google Sheets connection to your account.
 Send it the sheet link and [INSTINCT.md](INSTINCT.md) (there's a ready-made message at the end of that file).
@@ -64,6 +82,8 @@ Don't share the sheet by link, and don't publish it to the web.
 - **Disconnect** (Settings): the sheet is left untouched. You can copy its list back to the device.
 
 ## Troubleshooting
+- "Your browser is blocking Google sign-in": see the privacy-browser section above.
+- "Google refused: make sure your Gmail is on the Test users list": add it under the consent screen's Audience page.
 - `origin_mismatch` / `redirect_uri_mismatch` on sign-in: the Authorized JavaScript origin isn't exactly `https://arcdemonx.github.io`.
 - `access_denied`: your Gmail isn't on the Test users list.
 - Picker opens but the sheet won't load (403/404): the API key restrictions or the Drive API. The app uses the number before the `-` in the Client ID as the Picker's App ID; that should be your project number (shown in the Cloud console's project info).

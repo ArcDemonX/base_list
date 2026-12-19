@@ -1,7 +1,9 @@
 // Network-first service worker: always serves the latest version when online,
 // falls back to the cached copy when offline (or when the network is very slow).
-const CACHE = 'base-list-v14';
-const ASSETS = ['./', './index.html', './style.css', './app.js', './manifest.webmanifest', './icon.svg', './icon-192.png'];
+// It caches only this site's own files. Google sign-in and Sheets API requests are cross-origin,
+// so they are never intercepted or cached here (no list data or tokens ever land in this cache).
+const CACHE = 'base-list-v15';
+const ASSETS = ['./', './index.html', './style.css', './ops.js', './sync.js', './app.js', './manifest.webmanifest', './icon.svg', './icon-192.png'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)));
@@ -18,7 +20,9 @@ self.addEventListener('activate', e => {
 
 self.addEventListener('fetch', e => {
   const req = e.request;
-  if (req.method !== 'GET' || new URL(req.url).origin !== location.origin) return;
+  const url = new URL(req.url);
+  if (req.method !== 'GET' || url.origin !== location.origin) return;   // Google APIs: straight to network
+  if (req.headers.has('Authorization')) return;
   e.respondWith((async () => {
     const cached = await caches.match(req, { ignoreSearch: true });
     const network = fetch(req).then(res => {

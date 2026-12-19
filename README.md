@@ -21,10 +21,14 @@ A mobile-first Hebrew/English app for tracking your gear at base: what's there, 
 - Dark, light and auto themes; full Hebrew and English
 - Export/import JSON with a backup reminder; copy the whole list as text
 - Installable PWA that works offline (add to home screen)
+- **Optional Google Sheets sync:** one private sheet becomes the source of truth, so an assistant (e.g. Instinct) can edit the same list. Every change, from the app or the assistant, is a row appended to an `Ops` tab, and conflicting edits are shown instead of overwritten. Setup: [SHEETS_SETUP.md](SHEETS_SETUP.md). Format for other writers: [INSTINCT.md](INSTINCT.md).
 
 ## Usage
 Open `index.html` in any browser. No install needed.
 Data is saved locally in your browser (localStorage). Data from earlier versions loads automatically.
+With Google Sheets sync on, the list lives in your sheet instead; the device keeps only display settings and a read-only copy of the last synced list.
+
+Tests for the change-log rules: `node --test tests/ops.test.js`
 
 **Live site:** https://arcdemonx.github.io/base_list/
 

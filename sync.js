@@ -47,7 +47,7 @@ function syncWriteCache() {
 
 function syncInit() {
   syncLoadCfg();
-  if (SYNC.cfg.clientId) loadScript(GIS_SRC).catch(() => {});
+  if (SYNC.cfg.clientId) loadGis().catch(() => {});
   if (!SYNC.on) return;
   const cache = readJSON(SK.cache, null);
   if (cache && cache.sheetId === SYNC.cfg.sheetId && cache.view) {
@@ -157,6 +157,32 @@ function loadScript(src) {
   return scripts[src];
 }
 const gisReady = () => !!(window.google && google.accounts && google.accounts.oauth2);
+
+// Google's sign-in script can be blocked by privacy browsers (IronFox, Brave, uBlock Origin lists
+// that hide "Sign in with Google"). Blockers sometimes swap in an empty script, so "loaded" isn't enough:
+// the google.accounts.oauth2 object has to exist.
+let gisState = 'idle';   // idle | loading | ready | blocked
+function loadGis() {
+  if (gisReady()) { gisState = 'ready'; return Promise.resolve(); }
+  gisState = 'loading';
+  return loadScript(GIS_SRC).then(
+    () => { if (gisReady()) { gisState = 'ready'; return; } gisState = 'blocked'; delete scripts[GIS_SRC]; throw new Error('gis-blocked'); },
+    () => { gisState = 'blocked'; throw new Error('gis-blocked'); },
+  ).finally(() => { if (S.view === 'settings') renderSettings(); });
+}
+const timeout = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('gis-slow')), ms))]);
+
+// Readable reason for a failed sign-in (codes come from Google Identity Services or from loadGis)
+function authErrorText(e) {
+  const m = (e && e.message) || '';
+  if (m === 'gis-blocked') return t('sync_gis_blocked');
+  if (m === 'gis-slow') return t('sync_gis_slow');
+  if (m === 'popup_failed_to_open') return t('sync_popup_blocked');
+  if (m === 'popup_closed') return t('sync_auth_cancel');
+  if (m === 'access_denied') return t('sync_access_denied');
+  if (m === 'no-client') return t('sync_cfg_bad');
+  return t('sync_auth_fail') + (m && m !== 'auth' ? ` (${m})` : '');
+}
 const tokenValid = () => !!SYNC.token && Date.now() < SYNC.tokenExp;
 
 function settleToken(err) {
@@ -170,12 +196,14 @@ function requestToken() {
   const wait = new Promise((resolve, reject) => SYNC.tokenWaiters.push({ resolve, reject }));
   if (SYNC.tokenBusy) return wait;
   if (!SYNC.cfg.clientId) { settleToken(new Error('no-client')); return wait; }
-  if (!gisReady()) {
-    loadScript(GIS_SRC).catch(() => {});
-    toast(t('sync_loading_google'));
-    settleToken(new Error('gis-loading'));
-    return wait;
-  }
+  SYNC.tokenBusy = true;
+  if (gisReady()) openGooglePopup();
+  // Not loaded yet: wait briefly. Browsers keep a tap "fresh" for about 5 seconds, so the popup is still allowed.
+  else timeout(loadGis(), 3500).then(openGooglePopup, e => settleToken(e));
+  return wait;
+}
+
+function openGooglePopup() {
   if (!SYNC.tokenClient) {
     SYNC.tokenClient = google.accounts.oauth2.initTokenClient({
       client_id: SYNC.cfg.clientId,
@@ -190,15 +218,13 @@ function requestToken() {
       error_callback: e => settleToken(new Error((e && e.type) || 'popup')),
     });
   }
-  SYNC.tokenBusy = true;
   try { SYNC.tokenClient.requestAccessToken({ prompt: '' }); }
   catch (e) { settleToken(e); }
-  return wait;
 }
 
 function syncConnect() {
   if (!navigator.onLine) { setSyncStatus('offline'); toast(t('sync_offline_ro')); return; }
-  requestToken().then(() => syncRefresh(true), e => { if (e.message !== 'gis-loading') toast(t('sync_auth_fail')); });
+  requestToken().then(() => syncRefresh(true), e => toast(authErrorText(e)));
 }
 
 // ── Sheets API ──
@@ -369,8 +395,7 @@ async function pumpQueue() {
       toast(t('sync_not_saved_net'));
       setSyncStatus('offline');
     } else if (!appended) {
-      toast(e.auth || /^(no-client|gis-loading|popup|popup_closed|popup_failed_to_open|access_denied|scope|auth)$/.test(e.message)
-        ? t('sync_not_saved_auth') : t('sync_not_saved_err', e.message));
+      toast(e.status ? t('sync_not_saved_err', e.message) : t('sync_not_saved_auth') + ' — ' + authErrorText(e));
       if (e.status) syncFail(e);
     }
   } finally {
@@ -493,7 +518,7 @@ async function withBusy(fn) {
   try { return await fn(); }
   catch (e) {
     if (e.net) toast(t('sync_offline_ro'));
-    else if (e.auth) toast(t('sync_auth_fail'));
+    else if (e.auth) toast(authErrorText(e));
     else noticeDialog(t('sync_error'), e.message);
   }
 }
@@ -526,7 +551,7 @@ function switchTo(id, title, rows, st) {
 }
 
 async function syncCreate() {
-  try { await requestToken(); } catch (e) { if (e.message !== 'gis-loading') toast(t('sync_auth_fail')); return; }
+  try { await requestToken(); } catch (e) { noticeDialog(t('sync_auth_fail'), authErrorText(e)); return; }
   const ok = await confirmDialog(t('sync_create_c'), t('sync_create_s', S.items.length), t('sync_create_btn'));
   if (!ok) return;
   exportData();
@@ -563,9 +588,9 @@ async function showPicker() {
 }
 
 async function syncPick() {
-  try { await requestToken(); } catch (e) { if (e.message !== 'gis-loading') toast(t('sync_auth_fail')); return; }
+  try { await requestToken(); } catch (e) { noticeDialog(t('sync_auth_fail'), authErrorText(e)); return; }
   let doc;
-  try { doc = await showPicker(); } catch { toast(t('sync_picker_fail')); return; }
+  try { doc = await showPicker(); } catch { noticeDialog(t('sync_error'), t('sync_picker_fail')); return; }
   if (!doc) return;
   await withBusy(async () => {
     const id = doc.id;
@@ -638,18 +663,24 @@ function syncSaveCreds(clientId, apiKey) {
   if (clientId !== SYNC.cfg.clientId) { SYNC.tokenClient = null; SYNC.token = ''; }
   SYNC.cfg.clientId = clientId; SYNC.cfg.apiKey = apiKey;
   syncSaveCfg();
-  loadScript(GIS_SRC).catch(() => {});
+  loadGis().catch(() => {});
   toast(t('sync_cfg_saved'));
   return true;
 }
 
 // ── settings card ──
+function gisStatusHTML() {
+  const st = gisReady() ? 'ready' : gisState;
+  const label = { ready: '✅ ' + t('sync_gis_ready'), loading: '⏳ ' + t('sync_gis_loading'), blocked: '⛔ ' + t('sync_gis_blocked'), idle: '⏳ ' + t('sync_gis_loading') }[st];
+  return `<p class="gis-status gis-${st}">${label}${st === 'blocked' ? ` <button class="link" data-action="sync-gis-retry">${t('sync_retry')}</button>` : ''}</p>`;
+}
 function syncSettingsHTML() {
   if (!SYNC.on) {
     const has = SYNC.cfg.clientId && SYNC.cfg.apiKey;
     return `<div class="card">
       <h3 class="card-title">☁️ ${t('sync_title')}</h3>
       <p class="hint">${t('sync_desc')}</p>
+      ${SYNC.cfg.clientId ? gisStatusHTML() : ''}
       <form class="sync-form" data-form="sync-cfg">
         <label class="field"><span class="field-label">OAuth Client ID</span>
           <input class="input" id="syncClientId" autocomplete="off" spellcheck="false" dir="ltr" value="${esc(SYNC.cfg.clientId)}" placeholder="1234…apps.googleusercontent.com"></label>
@@ -670,6 +701,7 @@ function syncSettingsHTML() {
     <h3 class="card-title">☁️ ${t('sync_title')}</h3>
     <div class="sync-sheet"><a href="${url}" target="_blank" rel="noopener">📄 ${esc(SYNC.cfg.sheetName || t('sync_open_sheet'))}</a></div>
     <p class="hint">${SYNC.syncedAt ? t('sync_last', fmtTime(SYNC.syncedAt)) : t('sync_never')}</p>
+    ${gisStatusHTML()}
     <div class="btn-grid">
       <button class="btn btn-soft" data-action="sync-connect">🔄 ${t('sync_now')}</button>
       <button class="btn btn-danger-ghost" data-action="sync-off">⏏ ${t('sync_off')}</button>
@@ -704,7 +736,13 @@ const SYNC_STRINGS = {
     sync_st_auth: 'לחץ כדי לסנכרן', sync_st_offline: 'אין קליטה — לקריאה בלבד', sync_from_time: d => `רשימה מ-${d}`,
     sync_connect_btn: 'סנכרן', sync_retry: 'נסה שוב', sync_error: 'שגיאת סנכרון',
     sync_offline_ro: 'אין קליטה — הרשימה לקריאה בלבד עד שתחזור קליטה',
-    sync_loading_google: 'ההתחברות ל-Google עוד נטענת — נסה שוב עוד רגע',
+    sync_gis_ready: 'ההתחברות ל-Google מוכנה',
+    sync_gis_loading: 'ההתחברות ל-Google נטענת…',
+    sync_gis_blocked: 'הדפדפן חוסם את ההתחברות של Google (חוסם פרסומות/מעקב). אפשר את accounts.google.com לאתר הזה — ראה מדריך.',
+    sync_gis_slow: 'ההתחברות ל-Google נטענת לאט. בדוק קליטה ולחץ שוב.',
+    sync_popup_blocked: 'הדפדפן חסם את חלון ההתחברות של Google. אפשר חלונות קופצים לאתר הזה ולחץ שוב.',
+    sync_auth_cancel: 'ההתחברות בוטלה',
+    sync_access_denied: 'Google סירב: ודא שה-Gmail שלך ברשימת Test users.',
     sync_auth_fail: 'ההתחברות ל-Google בוטלה או נכשלה',
     sync_not_saved_auth: 'לא נשמר — צריך להתחבר ל-Google',
     sync_not_saved_net: 'לא נשמר — אין חיבור',
@@ -713,7 +751,7 @@ const SYNC_STRINGS = {
     sync_late_saved: 'שינוי מקודם כן הגיע לגיליון',
     sync_no_access: 'אין גישה לגיליון. אולי הוא נמחק, או שצריך לבחור אותו שוב.',
     sync_local_only: 'לא זמין בזמן סנכרון עם Google Sheets',
-    sync_picker_fail: 'בוחר הקבצים של Google לא נפתח',
+    sync_picker_fail: 'בוחר הקבצים של Google לא נפתח — אולי בגלל הגדרות הפרטיות של הדפדפן. השתמש ב"גיליון חדש מהרשימה שלי".',
     sync_working: 'עובד על זה…',
     sync_now: 'סנכרן עכשיו', sync_off: 'נתק', sync_open_sheet: 'פתח גיליון',
     sync_off_c: 'לנתק מ-Google Sheets?', sync_off_s: 'הגיליון עצמו לא משתנה ולא נמחק.',
@@ -760,7 +798,13 @@ const SYNC_STRINGS = {
     sync_st_auth: 'Tap to sync', sync_st_offline: 'Offline — read-only', sync_from_time: d => `list from ${d}`,
     sync_connect_btn: 'Sync', sync_retry: 'Retry', sync_error: 'Sync error',
     sync_offline_ro: 'Offline — the list is read-only until you have reception',
-    sync_loading_google: 'Google sign-in is still loading — try again in a moment',
+    sync_gis_ready: 'Google sign-in is ready',
+    sync_gis_loading: 'Google sign-in is loading…',
+    sync_gis_blocked: 'Your browser is blocking Google sign-in (ad/tracker blocker). Allow accounts.google.com on this site — see the guide.',
+    sync_gis_slow: 'Google sign-in is slow to load. Check reception and tap again.',
+    sync_popup_blocked: "The browser blocked Google's sign-in window. Allow pop-ups for this site and tap again.",
+    sync_auth_cancel: 'Sign-in was cancelled',
+    sync_access_denied: 'Google refused: make sure your Gmail is on the Test users list.',
     sync_auth_fail: 'Google sign-in was cancelled or failed',
     sync_not_saved_auth: 'Not saved — sign in to Google first',
     sync_not_saved_net: 'Not saved — no connection',
@@ -769,7 +813,7 @@ const SYNC_STRINGS = {
     sync_late_saved: 'A change from earlier did reach the sheet',
     sync_no_access: 'No access to the sheet. It may have been deleted, or you need to pick it again.',
     sync_local_only: 'Not available while syncing with Google Sheets',
-    sync_picker_fail: "Google's file picker didn't open",
+    sync_picker_fail: "Google's file picker didn't open — possibly the browser's privacy settings. Use \"New sheet from my list\" instead.",
     sync_working: 'Working on it…',
     sync_now: 'Sync now', sync_off: 'Disconnect', sync_open_sheet: 'Open sheet',
     sync_off_c: 'Disconnect from Google Sheets?', sync_off_s: 'The sheet itself is not changed or deleted.',

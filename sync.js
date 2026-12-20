@@ -677,7 +677,8 @@ async function syncDisconnect() {
 function syncSaveCreds(clientId, apiKey) {
   clientId = clientId.trim(); apiKey = apiKey.trim();
   if (!/^\d+-[a-z0-9]+\.apps\.googleusercontent\.com$/.test(clientId)) { toast(t('sync_cfg_bad')); return false; }
-  if (!/^[A-Za-z0-9_-]{20,}$/.test(apiKey)) { toast(t('sync_key_bad')); return false; }
+  // the API key is only needed for the "Existing sheet" picker, so it may be left empty
+  if (apiKey && !/^[A-Za-z0-9_-]{20,}$/.test(apiKey)) { toast(t('sync_key_bad')); return false; }
   if (clientId !== SYNC.cfg.clientId) { SYNC.tokenClient = null; SYNC.token = ''; }
   SYNC.cfg.clientId = clientId; SYNC.cfg.apiKey = apiKey;
   syncSaveCfg();

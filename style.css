@@ -572,3 +572,8 @@ body.readonly #sheetActions .btn { opacity: .45; }
 .gis-status.gis-blocked { color: var(--danger); font-weight: 700; }
 .gis-status.gis-ready { color: var(--ok); }
 .cp-suggest { color: var(--warn); font-weight: 700; }
+.test-card { border-style: dashed; }
+.test-panel { margin-top: 10px; padding: 10px; border-radius: 12px; background: var(--surface2); }
+.test-msg { font-size: 13px; margin-top: 8px; }
+.test-msg.test-ok { color: var(--ok); font-weight: 700; }
+.test-msg.test-fail { color: var(--danger); font-weight: 700; }

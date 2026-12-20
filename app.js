@@ -624,6 +624,7 @@ function renderSettings() {
   </div>
 
   ${syncSettingsHTML()}
+  ${syncTestHTML()}
 
   <div class="card">
     <h3 class="card-title">${t('set_data')}</h3>
@@ -1172,6 +1173,8 @@ const ACTIONS = {
   'sync-off': () => syncDisconnect(),
   'sync-gis-retry': () => loadGis().catch(() => {}),
   'sync-compact': () => syncCompact(false),
+  'sync-test-create': () => syncTestCreate(),
+  'sync-test-bump': () => syncTestBump(),
   'sync-compact-resume': () => syncCompact(true),
   'sync-unfreeze': () => syncUnfreeze(),
 };

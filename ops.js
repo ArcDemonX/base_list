@@ -17,7 +17,9 @@ const OPID_RE = /^[A-Za-z0-9_.:-]{1,80}$/;
 const EDIT_FIELDS = ['name', 'target', 'cat', 'location', 'note', 'kind', 'useN', 'useEvery'];
 const ADD_FIELDS = [...EDIT_FIELDS, 'qty', 'useAcc'];
 const PUBLIC = new Set(['item.add', 'item.set', 'item.delete', 'item.restore', 'qty.add', 'qty.set',
-  'pack.check', 'pack.uncheck', 'pack.reset', 'cat.add', 'cat.rename', 'cat.delete', 'cat.pin', 'day.pass', 'op.undo']);
+  'pack.check', 'pack.uncheck', 'pack.reset', 'cat.add', 'cat.rename', 'cat.delete', 'cat.pin', 'day.pass', 'op.undo',
+  // log maintenance, written only by the app's "compact log" (see the checkpoint section below)
+  'log.freeze', 'log.unfreeze', 'checkpoint.begin', 'checkpoint.item', 'checkpoint.end']);
 const BAD = Symbol('bad');
 
 const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -55,7 +57,8 @@ const invalid = detail => ({ status: 'invalid', code: 'invalid', detail });
 
 // ── state ──
 function emptyState() {
-  return { items: [], cats: [], pinned: [], pack: { done: [], prev: {} }, lastDay: 0, log: {}, issues: [], rows: 0 };
+  // frozen: op_id of an active log.freeze · cp: '' | 'open' | 'closed' | 'broken' (checkpoint progress)
+  return { items: [], cats: [], pinned: [], pack: { done: [], prev: {} }, lastDay: 0, log: {}, issues: [], rows: 0, frozen: '', cp: '' };
 }
 const find = (st, key) => st.items.find(i => i.key === key);
 function needLive(st, key) {
@@ -307,6 +310,67 @@ const H = {
     return ok(null);
   },
 
+  // ── log maintenance ──
+  // Pause: every later row (except log.unfreeze) is rejected, so a checkpoint can be taken from a fixed state.
+  'log.freeze'(st, op) {
+    if (st.frozen) return noop('same', 'already paused');
+    st.frozen = op.opId;
+    return ok(null);
+  },
+  'log.unfreeze'(st) {
+    if (!st.frozen) return noop('same', 'not paused');
+    st.frozen = '';
+    return ok(null);
+  },
+
+  // A checkpoint starts a fresh log with the complete state of the old one:
+  // checkpoint.begin (categories, pins, checklist, last day) → one checkpoint.item per item → checkpoint.end.
+  // It must be the very first row of a log. Items keep rev and qtyOp, so unticking an item that was
+  // ticked before the checkpoint still restores (or keeps) its count exactly as before.
+  'checkpoint.begin'(st, op, p) {
+    if (st.cp) return conflict('checkpoint_bad', 'only one checkpoint per log');
+    if (Object.keys(st.log).length || st.items.length || st.cats.length) return conflict('checkpoint_bad', 'a checkpoint must be the first row of a log');
+    const cats = Array.isArray(p.cats) ? p.cats : BAD;
+    const pinned = Array.isArray(p.pinned) ? p.pinned : BAD;
+    const pk = isObj(p.pack) ? p.pack : BAD;
+    if (cats === BAD || pinned === BAD || pk === BAD) return invalid('cats, pinned and pack are required');
+    if (cats.some(c => catName(c) === BAD) || new Set(cats).size !== cats.length) return invalid('bad category list');
+    if (pinned.some(c => !cats.includes(c))) return invalid('pinned category missing from cats');
+    if (!Array.isArray(pk.done) || pk.done.some(k => typeof k !== 'string' || !ID_RE.test(k))) return invalid('bad pack.done');
+    if (!isObj(pk.prev) || Object.entries(pk.prev).some(([k, v]) => !ID_RE.test(k) || !isObj(v) || int(v.qty, 0) === BAD || typeof v.op !== 'string' || !v.op)) return invalid('bad pack.prev');
+    const lastDay = Number(p.lastDay || 0), n = int(p.items, 0, 1e5);
+    if (!Number.isFinite(lastDay) || lastDay < 0 || n === BAD) return invalid('bad lastDay or items');
+    st.cats = [...cats]; st.pinned = [...pinned]; st.lastDay = lastDay;
+    st.cpData = { done: [...pk.done], prev: JSON.parse(JSON.stringify(pk.prev)), items: n };
+    st.cp = 'open';
+    return ok(null);
+  },
+  'checkpoint.item'(st, op, p) {
+    if (st.cp !== 'open') return conflict('checkpoint_bad', 'not inside a checkpoint');
+    if (!op.key) return invalid('item_id is required');
+    if (find(st, op.key)) return conflict('exists', `item id ${op.key} already exists`);
+    const { rev, qtyOp, ...rest } = p;
+    const [f, err] = readFields(rest, ADD_FIELDS); if (err) return err;
+    if (!f.name) return invalid('name is required');
+    const r = int(rev, 1, 1e9);
+    if (r === BAD || typeof qtyOp !== 'string' || !qtyOp || qtyOp.length > 80) return invalid('rev and qtyOp are required');
+    st.items.push({ key: op.key, name: '', target: 1, qty: 0, cat: '', location: '', note: '', kind: 'count',
+      useN: 1, useEvery: 1, useAcc: 0, ...f, rev: r, qtyOp, deleted: false });
+    return ok(null);
+  },
+  'checkpoint.end'(st, op, p) {
+    if (st.cp !== 'open') return conflict('checkpoint_bad', 'not inside a checkpoint');
+    const d = st.cpData;
+    const keys = new Set(st.items.map(i => i.key));
+    const bad = int(p.items, 0, 1e5) !== st.items.length || d.items !== st.items.length ||
+      d.done.some(k => !keys.has(k)) || Object.keys(d.prev).some(k => !d.done.includes(k));
+    if (bad) { st.cp = 'broken'; return conflict('checkpoint_bad', 'checkpoint does not add up'); }
+    st.pack = { done: d.done, prev: d.prev };
+    delete st.cpData;
+    st.cp = 'closed';
+    return ok(null);
+  },
+
   // Undo any earlier applied op by its op_id. The inverse goes through the normal checks,
   // so undoing a stale change is rejected instead of overwriting newer data.
   'op.undo'(st, op, p) {
@@ -327,6 +391,9 @@ const H = {
 function applyAction(st, op) {
   const fn = H[op.action];
   if (!fn || (!PUBLIC.has(op.action) && !op.internal)) return { status: 'unsupported', code: 'unsupported', detail: `unknown action "${op.action}"` };
+  if (st.cp === 'broken') return conflict('checkpoint_bad', 'this log starts with a broken checkpoint');
+  if (st.cp === 'open' && !op.action.startsWith('checkpoint.')) return conflict('checkpoint_open', 'the checkpoint is not finished yet');
+  if (st.frozen && op.action !== 'log.unfreeze' && !op.internal) return conflict('frozen', 'the log is paused for cleanup; re-read Ops in a minute and retry');
   return fn(st, op, op.payload || {});
 }
 
@@ -339,7 +406,8 @@ function issue(st, op, r) {
 // Apply one op and record it under its op_id. A repeated op_id is a retry and is ignored.
 function exec(st, op, sig) {
   const prev = st.log[op.opId];
-  if (prev) {
+  // a row rejected only because the log was paused may be retried with the same op_id once it's unpaused
+  if (prev && !(prev.code === 'frozen' && !st.frozen)) {
     if (prev.sig !== sig) issue(st, op, { status: 'duplicate', code: 'dup_opid', detail: 'op_id reused with different content; ignored' });
     return prev;
   }
@@ -399,9 +467,31 @@ function view(st) {
   };
 }
 
+// The rows that start a new log from the current state (see checkpoint.* above). mk(action, key, payload) → op
+function checkpointOps(st, from, mk) {
+  const live = st.items.filter(i => !i.deleted);
+  const ops = [mk('checkpoint.begin', '', { from: from || {}, cats: st.cats, pinned: st.pinned,
+    pack: { done: st.pack.done, prev: st.pack.prev }, lastDay: st.lastDay, items: live.length })];
+  live.forEach(i => ops.push(mk('checkpoint.item', i.key, { name: i.name, target: i.target, qty: i.qty, cat: i.cat,
+    location: i.location, note: i.note, kind: i.kind, useN: i.useN, useEvery: i.useEvery, useAcc: i.useAcc, rev: i.rev, qtyOp: i.qtyOp })));
+  ops.push(mk('checkpoint.end', '', { items: live.length }));
+  return ops;
+}
+
+// Everything that decides what the list shows and how later rows behave. Two logs with the same
+// fingerprint give the same inventory, packing list, undo-on-untick and day-pass results.
+function fingerprint(st) {
+  const prev = {};
+  Object.keys(st.pack.prev).sort().forEach(k => { prev[k] = [st.pack.prev[k].qty, st.pack.prev[k].op]; });
+  return JSON.stringify({
+    items: st.items.filter(i => !i.deleted).map(i => [i.key, i.name, i.target, i.qty, i.cat, i.location, i.note, i.kind, i.useN, i.useEvery, i.useAcc, i.rev, i.qtyOp]),
+    cats: st.cats, pinned: st.pinned, done: st.pack.done, prev, lastDay: st.lastDay,
+  });
+}
+
 function makeRow(op) {
   return [FORMAT, op.opId, op.ts, op.source, op.action, op.key || '', JSON.stringify(op.payload || {})];
 }
 
-return { FORMAT, TAB, HEADERS, ID_RE, OPID_RE, EDIT_FIELDS, ADD_FIELDS, replay, withPending, view, makeRow, parseId, emptyState };
+return { FORMAT, TAB, HEADERS, ID_RE, OPID_RE, EDIT_FIELDS, ADD_FIELDS, replay, withPending, view, makeRow, parseId, emptyState, checkpointOps, fingerprint };
 });

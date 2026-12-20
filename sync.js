@@ -29,6 +29,7 @@ const SYNC = {
   uncertain: [],           // [{ op, tries }] appends that failed mid-flight: may or may not be in the sheet
   seenIssues: 0,
   tamper: false,
+  compacting: false,       // this device is running "compact log"
 };
 
 // ── config + cache ──
@@ -110,7 +111,8 @@ function setSyncStatus(s, err) {
 }
 
 function syncCanWrite() {
-  return SYNC.on && navigator.onLine && SYNC.status !== 'offline' && SYNC.status !== 'error';
+  return SYNC.on && navigator.onLine && SYNC.status !== 'offline' && SYNC.status !== 'error' &&
+    !SYNC.compacting && !(SYNC.state && SYNC.state.frozen);
 }
 
 function fmtTime(ts) {
@@ -132,7 +134,12 @@ function renderSyncBar() {
   const when = fmtTime(SYNC.syncedAt);
   const busy = SYNC.pending.length || SYNC.sending;
   let cls = 'ok', html;
-  if (SYNC.status === 'offline') { cls = 'off'; html = `📴 <b>${t('sync_st_offline')}</b><span>${when ? t('sync_from_time', when) : ''}</span>`; }
+  if (SYNC.compacting) { cls = 'busy'; html = `🧹 <span>${t('cp_running')}</span>`; }
+  else if (SYNC.state && SYNC.state.frozen && SYNC.status !== 'offline') {
+    cls = 'err';
+    html = `🧹 <span>${t('cp_interrupted')}</span><button class="sb-btn" data-action="sync-compact-resume">${t('cp_resume')}</button><button class="sb-btn" data-action="sync-unfreeze">${t('cp_cancel')}</button>`;
+  }
+  else if (SYNC.status === 'offline') { cls = 'off'; html = `📴 <b>${t('sync_st_offline')}</b><span>${when ? t('sync_from_time', when) : ''}</span>`; }
   else if (SYNC.status === 'error') { cls = 'err'; html = `⚠️ <span>${esc(SYNC.error || t('sync_error'))}</span><button class="sb-btn" data-action="sync-connect">${t('sync_retry')}</button>`; }
   else if (SYNC.status === 'auth') { cls = 'auth'; html = `🔑 <span>${t('sync_st_auth')}${when ? ` · ${t('sync_from_time', when)}` : ''}</span><button class="sb-btn" data-action="sync-connect">${t('sync_connect_btn')}</button>`; }
   else if (busy || SYNC.status === 'saving') { cls = 'busy'; html = `⏳ <span>${t('sync_st_saving')}</span>`; }
@@ -179,6 +186,7 @@ function authErrorText(e) {
   if (m === 'gis-slow') return t('sync_gis_slow');
   if (m === 'popup_failed_to_open') return t('sync_popup_blocked');
   if (m === 'popup_closed') return t('sync_auth_cancel');
+  if (m === 'popup_stuck') return t('sync_popup_stuck');
   if (m === 'access_denied') return t('sync_access_denied');
   if (m === 'no-client') return t('sync_cfg_bad');
   return t('sync_auth_fail') + (m && m !== 'auth' ? ` (${m})` : '');
@@ -215,9 +223,14 @@ function openGooglePopup() {
         SYNC.tokenExp = Date.now() + (Number(resp.expires_in) || 3600) * 1000 - 60000;
         settleToken(null);
       },
-      error_callback: e => settleToken(new Error((e && e.type) || 'popup')),
+      // closing a window that sat open for a while usually means it went blank (scripts blocked on accounts.google.com)
+      error_callback: e => {
+        const type = (e && e.type) || 'popup';
+        settleToken(new Error(type === 'popup_closed' && Date.now() - SYNC.tokenStart > 8000 ? 'popup_stuck' : type));
+      },
     });
   }
+  SYNC.tokenStart = Date.now();
   try { SYNC.tokenClient.requestAccessToken({ prompt: '' }); }
   catch (e) { settleToken(e); }
 }
@@ -253,14 +266,14 @@ async function api(path, { method = 'GET', body, query } = {}) {
 const sheetPath = (id, a1) => `/${encodeURIComponent(id)}/values/${encodeURIComponent(a1)}`;
 
 // fromRow is a sheet row number; row 1 is the header
-async function readRows(id, fromRow) {
-  const d = await api(sheetPath(id, `${OPS_TAB}!A${fromRow}:G`), { query: { valueRenderOption: 'UNFORMATTED_VALUE', majorDimension: 'ROWS' } });
+async function readRows(id, fromRow, tab = OPS_TAB) {
+  const d = await api(sheetPath(id, `${tab}!A${fromRow}:G`), { query: { valueRenderOption: 'UNFORMATTED_VALUE', majorDimension: 'ROWS' } });
   return (d && d.values) || [];
 }
 
 // The only write the app ever makes to the Ops tab: append rows as RAW values (never parsed as formulas).
-function appendOps(id, ops) {
-  return api(sheetPath(id, `${OPS_TAB}!A:G`) + ':append', {
+function appendOps(id, ops, tab = OPS_TAB) {
+  return api(sheetPath(id, `${tab}!A:G`) + ':append', {
     method: 'POST',
     query: { valueInputOption: 'RAW', insertDataOption: 'INSERT_ROWS' },
     body: { majorDimension: 'ROWS', values: ops.map(BaseOps.makeRow) },
@@ -268,6 +281,8 @@ function appendOps(id, ops) {
 }
 
 const rowSig = r => BaseOps.HEADERS.map((_, i) => (r && r[i] != null ? String(r[i]) : '')).join('\u0001');
+// After "compact log", Ops is a new tab that starts with a checkpoint: a replaced log, not a hand edit.
+const replacedLog = (old, rows) => !!(rows[0] && String(rows[0][4]).trim() === 'checkpoint.begin' && rowSig(rows[0]) !== rowSig(old[0]));
 
 // ── refresh ──
 let refreshing = null;
@@ -287,12 +302,12 @@ async function doRefresh(full) {
     if (full || !SYNC.state || !n) {
       rows = await readRows(id, 2);
       // rows already seen must still be there, unchanged and in the same order
-      if (SYNC.state && n && !old.every((r, i) => rowSig(r) === rowSig(rows[i]))) SYNC.tamper = true;
+      if (SYNC.state && n && !replacedLog(old, rows) && !old.every((r, i) => rowSig(r) === rowSig(rows[i]))) SYNC.tamper = true;
     } else {
       // re-read from our last known row: if it moved or changed, the tab was edited by hand
       const more = await readRows(id, n + 1);
       if (more.length && rowSig(more[0]) === rowSig(old[n - 1])) rows = old.slice(0, n - 1).concat(more);
-      else { SYNC.tamper = true; rows = await readRows(id, 2); }
+      else { rows = await readRows(id, 2); if (!replacedLog(old, rows)) SYNC.tamper = true; }
     }
     if (id !== SYNC.cfg.sheetId) return false;   // disconnected meanwhile
     SYNC.rows = rows;
@@ -333,6 +348,7 @@ function newOp(action, key, payload) {
 // have the user gesture. Returns false if the list is read-only right now.
 function syncPrepare() {
   if (!navigator.onLine || SYNC.status === 'offline') { toast(t('sync_offline_ro')); return false; }
+  if (SYNC.compacting || (SYNC.state && SYNC.state.frozen)) { toast(t('cp_paused')); return false; }
   if (SYNC.status === 'error') { toast(SYNC.error || t('sync_error')); return false; }
   if (!tokenValid() && !SYNC.tokenBusy) requestToken().catch(() => {});
   return true;
@@ -438,6 +454,7 @@ function resolveUncertain() {
 // changes from other writers (e.g. Instinct) that were rejected
 function reportOtherIssues() {
   const all = SYNC.state.issues;
+  if (all.length < SYNC.seenIssues) SYNC.seenIssues = 0;   // the log was replaced by a checkpoint
   const fresh = all.slice(SYNC.seenIssues).filter(i => i.source !== 'app' && i.status !== 'applied' && !i.warn);
   SYNC.seenIssues = all.length;
   syncWriteCache();
@@ -479,6 +496,7 @@ const README_LINES = [
   'The "Ops" tab is the list. Each row is one change. Current state = all rows replayed top to bottom.',
   'Only ever APPEND rows to Ops (values.append, valueInputOption RAW). Never sort, edit, insert or delete rows there.',
   'Columns: v | op_id | ts | source | action | item_id | payload (JSON object).',
+  'Tabs named "Ops archive ..." are old, read-only backups made by "compact log". Never write to them; always use "Ops".',
   'Full format, actions and rules: https://github.com/ArcDemonX/base_list/blob/master/INSTINCT.md',
 ];
 
@@ -668,6 +686,107 @@ function syncSaveCreds(clientId, apiKey) {
   return true;
 }
 
+// ── compact log: checkpoint + archive ────────────────────────────────────────
+// 1. Pause: append log.freeze to Ops. Every later row (app or assistant) is rejected and reported, not lost.
+// 2. Write the full state as checkpoint rows into a temporary tab.
+// 3. Replay the temporary tab: its fingerprint must equal the old log's exactly. Otherwise undo everything.
+// 4. One batchUpdate renames Ops → "Ops archive <date>" and the temporary tab → Ops, so every writer keeps using "Ops".
+// The archive stays in the same private spreadsheet, with a "don't edit" warning, and is never read again.
+const CP_SUGGEST = 1500;          // rows: Settings recommends compacting from here
+const CP_TMP = 'Ops (new)';
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+async function sheetMeta(id) {
+  const m = await api(`/${encodeURIComponent(id)}`, { query: { fields: 'properties.title,sheets.properties(sheetId,title),sheets.protectedRanges(protectedRangeId,range)' } });
+  return m.sheets.map(s => ({ ...s.properties, protectedRanges: s.protectedRanges || [] }));
+}
+const batch = (id, requests) => api(`/${encodeURIComponent(id)}:batchUpdate`, { method: 'POST', body: { requests } });
+
+async function syncCompact(resume) {
+  if (SYNC.compacting) return;
+  if (!navigator.onLine) { toast(t('sync_offline_ro')); return; }
+  try { await requestToken(); } catch (e) { noticeDialog(t('sync_auth_fail'), authErrorText(e)); return; }
+  if (!resume) {
+    const ok = await confirmDialog(t('cp_c'), t('cp_s', SYNC.rows.length), t('cp_btn'));
+    if (!ok) return;
+  }
+  const id = SYNC.cfg.sheetId;
+  let myFreeze = '';
+  SYNC.compacting = true;
+  renderSyncBar();
+  try {
+    // let our own queued changes land first
+    flushHeld(); pumpQueue();
+    for (let i = 0; (SYNC.pending.length || SYNC.sending) && i < 60; i++) await sleep(300);
+    if (SYNC.pending.length) throw new Error(t('cp_pending'));
+    if (!(await syncRefresh(true))) throw Object.assign(new Error('refresh'), { net: SYNC.status === 'offline' });
+
+    // 1. pause
+    if (!SYNC.state.frozen) {
+      const fr = newOp('log.freeze', '', { reason: 'checkpoint' });
+      await appendOps(id, [fr]);
+      myFreeze = fr.opId;
+      if (!(await syncRefresh(true))) throw Object.assign(new Error('refresh'), { net: true });
+      if (SYNC.state.frozen !== fr.opId) { myFreeze = ''; throw new Error(t('cp_busy')); }
+    }
+    const oldState = SYNC.state, oldRows = SYNC.rows.length, fp = BaseOps.fingerprint(oldState);
+    const d = new Date(), pad = x => String(x).padStart(2, '0');
+    const archive = `Ops archive ${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}.${pad(d.getMinutes())}`;
+
+    // 2. fresh tab with the checkpoint
+    let tabs = await sheetMeta(id);
+    const stale = tabs.find(x => x.title === CP_TMP);
+    if (stale) await batch(id, [{ deleteSheet: { sheetId: stale.sheetId } }]);
+    const added = await batch(id, [{ addSheet: { properties: { title: CP_TMP, gridProperties: { frozenRowCount: 1 } } } }]);
+    const tmpId = added.replies[0].addSheet.properties.sheetId;
+    await api(sheetPath(id, `${CP_TMP}!A1:G1`), { method: 'PUT', query: { valueInputOption: 'RAW' }, body: { values: [BaseOps.HEADERS] } });
+    const cps = BaseOps.checkpointOps(oldState, { archive, rows: oldRows, freeze: oldState.frozen }, newOp);
+    for (let i = 0; i < cps.length; i += 400) await appendOps(id, cps.slice(i, i + 400), CP_TMP);
+
+    // 3. verify: the new log must replay to exactly the same state
+    const rows = await readRows(id, 2, CP_TMP);
+    const st = BaseOps.replay(rows);
+    if (st.cp !== 'closed' || st.issues.length || BaseOps.fingerprint(st) !== fp) {
+      await batch(id, [{ deleteSheet: { sheetId: tmpId } }]).catch(() => {});
+      throw new Error(t('cp_verify_fail'));
+    }
+
+    // 4. swap names in one step; the new Ops gets the same "append only" warning
+    tabs = await sheetMeta(id);
+    const ops = tabs.find(x => x.title === OPS_TAB);
+    await batch(id, [
+      { updateSheetProperties: { properties: { sheetId: ops.sheetId, title: archive }, fields: 'title' } },
+      { updateSheetProperties: { properties: { sheetId: tmpId, title: OPS_TAB }, fields: 'title' } },
+      { addProtectedRange: { protectedRange: { range: { sheetId: tmpId }, warningOnly: true, description: 'Append-only change log. Do not sort, edit or delete rows.' } } },
+      ...ops.protectedRanges.map(pr => ({ updateProtectedRange: { protectedRange: { protectedRangeId: pr.protectedRangeId,
+        description: 'Archived change log (read-only backup). Never edit or write here.' }, fields: 'description' } })),
+    ]);
+    myFreeze = '';
+    SYNC.rows = rows; SYNC.state = st; SYNC.syncedAt = Date.now(); SYNC.seenIssues = 0; SYNC.tamper = false;
+    syncWriteCache();
+    const rejected = oldState.issues.filter(i => i.code === 'frozen' && i.source !== 'app').length;
+    noticeDialog(t('cp_done_t'), t('cp_done_s', oldRows, rows.length, archive) + (rejected ? '\n' + t('cp_rejected', rejected) : ''));
+  } catch (e) {
+    // lift our own pause so nothing stays blocked (if the swap did happen, this lands as a no-op in the new log)
+    if (myFreeze) { try { await appendOps(id, [newOp('log.unfreeze', '', { ref: myFreeze })]); } catch {} }
+    noticeDialog(t('cp_fail_t'), (e.net ? t('sync_offline_ro') : e.auth ? authErrorText(e) : e.message) + (myFreeze ? '' : '\n' + t('cp_fail_s')));
+  } finally {
+    SYNC.compacting = false;
+    await syncRefresh(true).catch(() => {});
+    syncRender();
+  }
+}
+
+// Lift a pause left behind by an interrupted compaction (e.g. the phone lost reception mid-way)
+async function syncUnfreeze() {
+  try { await requestToken(); } catch (e) { toast(authErrorText(e)); return; }
+  const ok = await confirmDialog(t('cp_cancel_c'), t('cp_cancel_s'), t('cp_cancel'));
+  if (!ok) return;
+  try { await appendOps(SYNC.cfg.sheetId, [newOp('log.unfreeze', '', {})]); }
+  catch (e) { syncFail(e); }
+  await syncRefresh(true);
+}
+
 // ── settings card ──
 function gisStatusHTML() {
   const st = gisReady() ? 'ready' : gisState;
@@ -706,6 +825,9 @@ function syncSettingsHTML() {
       <button class="btn btn-soft" data-action="sync-connect">🔄 ${t('sync_now')}</button>
       <button class="btn btn-danger-ghost" data-action="sync-off">⏏ ${t('sync_off')}</button>
     </div>
+    <h4 class="sync-sub">${t('cp_title')}</h4>
+    <p class="hint${SYNC.rows.length >= CP_SUGGEST ? ' cp-suggest' : ''}">${t('cp_rows', SYNC.rows.length)}${SYNC.rows.length >= CP_SUGGEST ? ' · ' + t('cp_suggest') : ''}</p>
+    <button class="btn btn-soft" data-action="sync-compact"${SYNC.rows.length < 2 ? ' disabled' : ''}>🧹 ${t('cp_btn')}</button>
     <h4 class="sync-sub">${t('sync_issues')}</h4>
     ${issues.length ? `<ul class="sync-issues">${issues.map(i => `<li>
       <span class="si-meta">${esc(fmtTime(Date.parse(i.ts)) || '')} · ${esc(i.source || '?')} · ${t('sync_row', i.row)}</span>
@@ -742,6 +864,7 @@ const SYNC_STRINGS = {
     sync_gis_slow: 'ההתחברות ל-Google נטענת לאט. בדוק קליטה ולחץ שוב.',
     sync_popup_blocked: 'הדפדפן חסם את חלון ההתחברות של Google. אפשר חלונות קופצים לאתר הזה ולחץ שוב.',
     sync_auth_cancel: 'ההתחברות בוטלה',
+    sync_popup_stuck: 'חלון Google נשאר ריק? חוסם הפרסומות חוסם אותו. בחלון של Google: תפריט ⋮ ← תוספות ← uBlock Origin ← כבה את כפתור ההפעלה ל-accounts.google.com, ואז נסה שוב.',
     sync_access_denied: 'Google סירב: ודא שה-Gmail שלך ברשימת Test users.',
     sync_auth_fail: 'ההתחברות ל-Google בוטלה או נכשלה',
     sync_not_saved_auth: 'לא נשמר — צריך להתחבר ל-Google',
@@ -776,6 +899,23 @@ const SYNC_STRINGS = {
     wn_kept: (n, q) => `${n}: הסימון בוטל. הכמות השתנתה אחרי האריזה, אז היא נשארת ${q}.`,
     wn_clamped: n => `${n}: הכמות לא יורדת מתחת ל-0`,
     ok: 'הבנתי',
+    cp_title: 'דחיסת היומן', cp_btn: 'דחוס יומן',
+    cp_rows: n => `${n} שורות ביומן`, cp_suggest: 'מומלץ לדחוס',
+    cp_c: 'לדחוס את היומן?',
+    cp_s: n => `${n} השורות יוחלפו בשורת נקודת-שמירה אחת לכל פריט. היומן הישן נשמר בגיליון כלשונית "Ops archive" לקריאה בלבד. בזמן הפעולה (כמה שניות) אי אפשר לשנות דברים, גם לא דרך Instinct. ביטול פעולה לא יגיע אחורה מעבר לנקודה הזו.`,
+    cp_running: 'דוחס את היומן — שינויים מושהים…',
+    cp_paused: 'דחיסת יומן בתהליך — שינויים מושהים לרגע',
+    cp_interrupted: 'דחיסת היומן נקטעה — שינויים מושהים',
+    cp_resume: 'המשך', cp_cancel: 'בטל השהיה',
+    cp_cancel_c: 'לבטל את ההשהיה?', cp_cancel_s: 'היומן הנוכחי ימשיך כרגיל, בלי דחיסה.',
+    cp_pending: 'יש שינויים שעוד לא נשמרו. נסה שוב בעוד רגע.',
+    cp_busy: 'מכשיר אחר כבר דוחס את היומן.',
+    cp_verify_fail: 'היומן החדש לא יצא זהה לישן, אז לא הוחלף. לא השתנה כלום.',
+    cp_done_t: 'היומן נדחס ✓',
+    cp_done_s: (a, b, name) => `${a} שורות → ${b}. הרשימה ורשימת האריזה זהות. הישן שמור בלשונית "${name}".`,
+    cp_rejected: n => `${n} שינויים מ-Instinct הגיעו בזמן הדחיסה ונדחו — צריך לשלוח אותם שוב.`,
+    cp_fail_t: 'הדחיסה לא הושלמה',
+    cp_fail_s: 'אם היומן נשאר מושהה, לחץ "המשך" או "בטל השהיה" בפס העליון.',
   },
   en: {
     sync_title: 'Google Sheets sync',
@@ -804,6 +944,7 @@ const SYNC_STRINGS = {
     sync_gis_slow: 'Google sign-in is slow to load. Check reception and tap again.',
     sync_popup_blocked: "The browser blocked Google's sign-in window. Allow pop-ups for this site and tap again.",
     sync_auth_cancel: 'Sign-in was cancelled',
+    sync_popup_stuck: "Did Google's window stay blank? Your ad blocker is blocking it. In that Google window: menu ⋮ → Extensions → uBlock Origin → turn the power button off for accounts.google.com, then try again.",
     sync_access_denied: 'Google refused: make sure your Gmail is on the Test users list.',
     sync_auth_fail: 'Google sign-in was cancelled or failed',
     sync_not_saved_auth: 'Not saved — sign in to Google first',
@@ -838,5 +979,22 @@ const SYNC_STRINGS = {
     wn_kept: (n, q) => `${n}: unchecked. The count changed after packing, so it stays ${q}.`,
     wn_clamped: n => `${n}: the count can't go below 0`,
     ok: 'OK',
+    cp_title: 'Compact log', cp_btn: 'Compact log',
+    cp_rows: n => `${n} rows in the log`, cp_suggest: 'compacting recommended',
+    cp_c: 'Compact the log?',
+    cp_s: n => `The ${n} rows are replaced by one checkpoint row per item. The old log stays in the sheet as a read-only "Ops archive" tab. For a few seconds nothing can be changed, including through Instinct. Undo won't reach back past this point.`,
+    cp_running: 'Compacting the log — changes paused…',
+    cp_paused: 'Compacting the log — changes are paused for a moment',
+    cp_interrupted: 'Compacting was interrupted — changes paused',
+    cp_resume: 'Resume', cp_cancel: 'Unpause',
+    cp_cancel_c: 'Unpause without compacting?', cp_cancel_s: 'The current log just carries on as before.',
+    cp_pending: 'Some changes are still saving. Try again in a moment.',
+    cp_busy: 'Another device is already compacting the log.',
+    cp_verify_fail: "The new log didn't come out identical to the old one, so it wasn't switched. Nothing changed.",
+    cp_done_t: 'Log compacted ✓',
+    cp_done_s: (a, b, name) => `${a} rows → ${b}. Inventory and packing list are identical. The old log is kept in the "${name}" tab.`,
+    cp_rejected: n => `${n} changes from Instinct arrived during compacting and were rejected — they need to be sent again.`,
+    cp_fail_t: "Compacting didn't finish",
+    cp_fail_s: 'If changes stay paused, tap "Resume" or "Unpause" in the top bar.',
   },
 };

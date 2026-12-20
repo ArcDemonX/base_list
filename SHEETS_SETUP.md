@@ -54,12 +54,17 @@ These browsers often block Google's sign-in script. When that happens, the app's
 
 1. **uBlock Origin** (built into IronFox). Pick one:
    - Easiest: open the app → browser menu ⋮ → Extensions → uBlock Origin → tap the big **power button** so it turns grey for this site → reload.
-   - Narrower: uBlock Origin → Dashboard → **My filters**, add these two lines → Apply changes:
+   - Narrower: uBlock Origin → Dashboard → **My filters**, add these lines → Apply changes:
      ```
      @@||accounts.google.com/gsi/client^$script,domain=arcdemonx.github.io
      @@||apis.google.com/js/api.js^$script,domain=arcdemonx.github.io
+     @@||accounts.google.com^$document
      ```
-2. **Enhanced Tracking Protection:** tap the shield/lock icon in the address bar → turn protection **off for this site**.
+   - **Google's sign-in window needs it too.** That window is a page on `accounts.google.com`, not on this site.
+     If it goes **blank/black after you approve**, uBlock is blocking it: in that window tap ⋮ → Extensions → uBlock Origin →
+     turn the power button **off for accounts.google.com**, close the blank window, and tap Sync again.
+     The `@@||accounts.google.com^$document` line above does the same thing permanently.
+2. **Enhanced Tracking Protection:** tap the shield/lock icon in the address bar → turn protection **off for this site**, and do the same once in Google's sign-in window (for `accounts.google.com`).
 3. Reload the app. Settings should now show "✅ Google sign-in is ready".
 4. **Pop-ups:** sign-in opens a small Google window. If the app says the browser blocked it, allow pop-ups for the site when the browser asks.
 5. **Delete data on quit:** if IronFox is set to delete cookies and site data when you close it, the app forgets your Client ID, API key and last synced list every time,

@@ -7,7 +7,7 @@ That spreadsheet is the only source of truth. There is no other list to keep in 
 ## Where
 
 - **Spreadsheet:** the private sheet the owner connected in the app (Settings → Google Sheets sync → the sheet link). It is never shared by link.
-- **Tab:** `Ops`. The `README` tab only explains the format.
+- **Tab:** `Ops`. The `README` tab only explains the format. Tabs named `Ops archive …` are old, read-only backups: never read them for the current state and never write to them. Always address the tab by the name `Ops`; after a cleanup it is a new tab with the same name.
 - **Range to append to:** `Ops!A:G`
 - **Row 1 (headers, exact):**
 
@@ -53,7 +53,9 @@ Item fields: `name` (text), `target` (how many needed, ≥ 1), `qty` (how many t
 | `cat.delete` | | `{"name":"Snacks"}` | Its items become uncategorized. |
 | `cat.pin` | | `{"name":"Clothing","pinned":true}` | Pin or unpin a category at the top. |
 | `day.pass` | | `{}` | "A day passed": every `kind:"use"` item drops by its rate. Only when the owner says so. |
-| `op.undo` | | `{"ref":"inst-1734600000000-k3f9"}` | Undo an earlier applied change by its `op_id`. Rejected if things changed in a way that makes the undo unsafe. |
+| `op.undo` | | `{"ref":"inst-1734600000000-k3f9"}` | Undo an earlier applied change by its `op_id`. Rejected if things changed in a way that makes the undo unsafe, or if the change is from before the last checkpoint. |
+
+Written only by the app's "compact log", never by you: `log.freeze`, `log.unfreeze`, `checkpoint.begin`, `checkpoint.item`, `checkpoint.end`.
 
 Example rows (cells A–G):
 
@@ -72,7 +74,14 @@ Example rows (cells A–G):
 
 ## Reading the current state
 
-Read `Ops!A2:G` (with `valueRenderOption=UNFORMATTED_VALUE`) and replay the rows **top to bottom**:
+Read `Ops!A2:G` (with `valueRenderOption=UNFORMATTED_VALUE`) and replay the rows **top to bottom**.
+
+**If the first data row is `checkpoint.begin`**, the log was compacted. That makes reading much easier:
+- `checkpoint.begin` gives `cats`, `pinned`, `lastDay` and the checklist: `pack.done` is the list of ticked ids, and `pack.prev` is each ticked item's count before the tick, plus the `op` that filled it.
+- Each `checkpoint.item` row is one complete item. Its payload holds every field, including the current `qty`, `rev`, `useAcc`, and `qtyOp` (the `op_id` of the last change to its count).
+- Start from that state, then apply the rows after `checkpoint.end` as usual. A `pack.uncheck` restores `prev.qty` only if the item's `qtyOp` still equals `prev.op`.
+
+Rules for every row:
 
 1. Skip blank rows and rows whose `v` isn't `1`.
 2. If an `op_id` was already seen, skip the row (it's a retry).
@@ -82,6 +91,7 @@ Read `Ops!A2:G` (with `valueRenderOption=UNFORMATTED_VALUE`) and replay the rows
 Rejected (changes nothing):
 - Any action on an id that doesn't exist, or on a deleted item (except `item.restore`).
 - `item.add` with an id that already exists.
+- **Anything after a `log.freeze` row, until a `log.unfreeze` row.** The app is compacting the log; this takes a few seconds.
 - `qty.set` whose `base` ≠ the current count.
 - `item.set` where any `base` field ≠ its current value.
 - `item.delete` whose `rev` ≠ the current `rev`.
@@ -106,6 +116,7 @@ Not rejected:
 3. Replay up to and including your row and check that it was applied, not rejected.
 4. Tell the owner the result with the new value, e.g. "✅ Socks −2 (now 5 of 7)". If it was rejected, say why ("the count changed to 6 meanwhile") and don't retry blindly.
 5. If the append call failed or timed out, read first. If your `op_id` is there, it worked. If it isn't, retry **with the same op_id**.
+6. If your row came after a `log.freeze` (rejected as paused): wait about a minute, read `Ops` again, and append the same row again with the same op_id. It will be on a fresh tab if compacting finished.
 
 ## Message to paste to Instinct
 

@@ -149,3 +149,86 @@ test('makeRow round-trips through replay', () => {
   const s = O.replay([r]);
   assert.equal(get(s, 'k1').name, '=SUM(A1)');
 });
+
+// ── checkpoint + archive ──
+const cpRows = (st, from) => O.checkpointOps(st, from || { archive: 'Ops archive test' },
+  (action, key, payload) => ({ opId: `cp-${++n}`, ts: '2026-12-20T10:00:00Z', source: 'app', action, key, payload })).map(O.makeRow);
+
+function busyLog() {
+  return [
+    row('cat.add', '', { name: 'Clothing' }), row('cat.add', '', { name: 'Hygiene' }), row('cat.add', '', { name: 'Empty cat' }),
+    row('cat.pin', '', { name: 'Hygiene', pinned: true }),
+    item('socks', { target: 7, qty: 2, cat: 'Clothing', kind: 'use', note: ' size 42 ' }),
+    item('shampoo', { target: 1, qty: 1, cat: 'Hygiene', kind: 'use', useN: 1, useEvery: 14, location: 'closet' }),
+    item('charger', { target: 1, qty: 1, location: 'bag', cat: '' }),
+    item('gone', { qty: 1 }),
+    row('pack.check', 'socks'),                    // fills 2 → 7, remembers 2
+    row('pack.check', 'charger'),
+    row('day.pass', '', {}, { ts: '2026-12-18T08:00:00Z' }),   // socks 7→6, shampoo acc 1/14
+    row('pack.check', 'gone'), row('item.delete', 'gone'),
+    row('item.set', 'charger', { set: { note: 'USB-C' } }),
+  ];
+}
+
+test('checkpoint reproduces the exact state, including packing memory and fractional usage', () => {
+  const old = st(busyLog());
+  const fresh = st(cpRows(old));
+  assert.equal(fresh.cp, 'closed');
+  assert.deepEqual(fresh.issues, []);
+  assert.equal(O.fingerprint(fresh), O.fingerprint(old));
+  assert.deepEqual(O.view(fresh), O.view(old));
+  assert.ok(Math.abs(get(fresh, 'shampoo').useAcc - 1 / 14) < 1e-12);
+});
+
+test('after a checkpoint, unticking still follows the same rules as before', () => {
+  const base = busyLog();
+  // ticked before the checkpoint, count untouched since: untick restores the remembered count
+  const s1 = st([...cpRows(st([item('a', { qty: 1, target: 4 }), row('pack.check', 'a')])), row('pack.uncheck', 'a')]);
+  assert.equal(get(s1, 'a').qty, 1);
+  // socks were ticked, then a day pass changed the count: untick keeps the count, in old and new log alike
+  const oldThen = st([...base, row('pack.uncheck', 'socks')]);
+  const newThen = st([...cpRows(st(base)), row('pack.uncheck', 'socks')]);
+  assert.equal(get(newThen, 'socks').qty, get(oldThen, 'socks').qty);
+  assert.equal(get(newThen, 'socks').qty, 6);
+});
+
+test('later rows after a checkpoint behave like they would on the old log', () => {
+  const base = busyLog();
+  const more = [row('qty.add', 'socks', { delta: -2 }), row('day.pass', '', {}, { ts: '2026-12-21T08:00:00Z' }),
+    row('item.set', 'charger', { set: { note: 'x' }, base: { note: 'USB-C' } }), row('cat.rename', '', { from: 'Hygiene', to: 'Bath' })];
+  const a = st([...base, ...more]);
+  const b = st([...cpRows(st(base)), ...more]);
+  assert.equal(O.fingerprint(a), O.fingerprint(b));
+  assert.deepEqual(O.view(a), O.view(b));
+});
+
+test('undo cannot reach back past a checkpoint', () => {
+  const base = [item('a'), row('qty.add', 'a', { delta: 2 }, { id: 'before' })];
+  const s = st([...cpRows(st(base)), row('op.undo', '', { ref: 'before' }, { id: 'u' })]);
+  assert.equal(rec(s, 'u').code, 'undo_missing');
+  assert.equal(get(s, 'a').qty, 2);
+});
+
+test('a checkpoint must be first and must add up', () => {
+  const late = st([item('x'), ...cpRows(st([item('a')]))]);
+  assert.ok(late.issues.some(i => i.code === 'checkpoint_bad'));
+  const rows = cpRows(st([item('a'), item('b')]));
+  rows.splice(2, 1);                                  // drop one checkpoint.item
+  const broken = st([...rows, row('qty.add', 'a', { delta: 1 }, { id: 'after' })]);
+  assert.equal(broken.cp, 'broken');
+  assert.equal(rec(broken, 'after').code, 'checkpoint_bad');
+  // nothing else may be written while a checkpoint is still open
+  const open = st([cpRows(st([item('a')]))[0], row('qty.add', 'a', { delta: 1 }, { id: 'mid' })]);
+  assert.equal(rec(open, 'mid').code, 'checkpoint_open');
+});
+
+test('freeze rejects writes; after unfreeze the same op_id can be retried', () => {
+  const s = st([item('a'), row('log.freeze', '', { reason: 'checkpoint' }, { id: 'f' }),
+    row('qty.add', 'a', { delta: 1 }, { id: 'late' }), row('log.unfreeze'), row('qty.add', 'a', { delta: 1 }, { id: 'late' })]);
+  assert.equal(get(s, 'a').qty, 1);
+  assert.equal(rec(s, 'late').status, 'applied');
+  assert.ok(s.issues.some(i => i.code === 'frozen' && i.opId === 'late'));
+  const frozen = st([item('a'), row('log.freeze'), row('qty.add', 'a', { delta: 5 })]);
+  assert.equal(get(frozen, 'a').qty, 0);
+  assert.ok(frozen.frozen);
+});

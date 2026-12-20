@@ -571,3 +571,4 @@ body.readonly #sheetActions .btn { opacity: .45; }
 .gis-status { font-size: 13px; margin: 6px 0; }
 .gis-status.gis-blocked { color: var(--danger); font-weight: 700; }
 .gis-status.gis-ready { color: var(--ok); }
+.cp-suggest { color: var(--warn); font-weight: 700; }

@@ -1171,6 +1171,9 @@ const ACTIONS = {
   'sync-pick': () => syncPick(),
   'sync-off': () => syncDisconnect(),
   'sync-gis-retry': () => loadGis().catch(() => {}),
+  'sync-compact': () => syncCompact(false),
+  'sync-compact-resume': () => syncCompact(true),
+  'sync-unfreeze': () => syncUnfreeze(),
 };
 
 // Actions that change the shared list. In synced mode they need reception (and open Google sign-in

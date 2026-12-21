@@ -21,12 +21,12 @@ A mobile-first Hebrew/English app for tracking your gear at base: what's there, 
 - Dark, light and auto themes; full Hebrew and English
 - Export/import JSON with a backup reminder; copy the whole list as text
 - Installable PWA that works offline (add to home screen)
-- **Optional Google Sheets sync:** one private sheet becomes the source of truth, so an assistant (e.g. Instinct) can edit the same list. Every change, from the app or the assistant, is a row appended to an `Ops` tab, and conflicting edits are shown instead of overwritten. When the log grows, **Compact log** (Settings) replaces it with a verified checkpoint and keeps the old one as a read-only archive tab. Setup: [SHEETS_SETUP.md](SHEETS_SETUP.md) (IronFox: use **Sign-in method → Redirect**).  Format for other writers: [INSTINCT.md](INSTINCT.md).
+- **Optional GitHub sync:** one file in a private GitHub repository becomes the source of truth, so an assistant (e.g. Instinct) can edit the same list. Every change, from the app or the assistant, is a line appended to `ops.jsonl`; writes use GitHub's version check, so nobody's change is lost, and conflicting edits are shown instead of overwritten. When the log grows, **Compact log** (Settings) replaces it with a verified checkpoint and keeps the old one in `archive/`. No Google services. Setup: [GITHUB_SETUP.md](GITHUB_SETUP.md). Format for other writers: [INSTINCT.md](INSTINCT.md).
 
 ## Usage
 Open `index.html` in any browser. No install needed.
 Data is saved locally in your browser (localStorage). Data from earlier versions loads automatically.
-With Google Sheets sync on, the list lives in your sheet instead; the device keeps only display settings and a read-only copy of the last synced list.
+With GitHub sync on, the list lives in your private repository instead; the device keeps only display settings and a read-only copy of the last synced list.
 
 Tests for the change-log rules: `node --test tests/ops.test.js`
 

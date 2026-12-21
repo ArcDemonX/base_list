@@ -1,3 +1,11 @@
+/* Heebo, self-hosted (SIL Open Font License, fonts/OFL.txt): no requests to any font service */
+@font-face { font-family: 'Heebo'; font-style: normal; font-display: swap; font-weight: 100 900;
+  src: url(fonts/heebo-hebrew-wght-normal.woff2) format('woff2');
+  unicode-range: U+0307-0308, U+0590-05FF, U+200C-2010, U+20AA, U+25CC, U+FB1D-FB4F; }
+@font-face { font-family: 'Heebo'; font-style: normal; font-display: swap; font-weight: 100 900;
+  src: url(fonts/heebo-latin-wght-normal.woff2) format('woff2');
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+
 /* ── TOKENS ─────────────────────────────────────────────────────────────────── */
 :root, :root[data-theme="dark"] {
   --bg: #0b0d14; --surface: #141724; --surface2: #1b1f2f; --surface3: #252a3d;
@@ -528,7 +536,7 @@ body.locked .toast.show { transform: translate(-50%, 0); }
 .mini-stepper button { width: 30px; height: 38px; font-size: 18px; color: var(--muted); }
 .mini-stepper input { width: 32px; height: 38px; text-align: center; font-size: 16px; font-weight: 800; background: transparent; border: none; outline: none; color: var(--text); }
 
-/* ── Google Sheets sync ─────────────────────────────────────────────────────── */
+/* ── GitHub sync ───────────────────────────────────────────────────────────── */
 .sync-bar {
   max-width: 608px; margin: 4px auto 0; padding: 7px 12px; border-radius: 12px; display: flex; align-items: center;
   flex-wrap: wrap; gap: 8px; font-size: 13px; background: var(--surface); border: 1px solid var(--border); color: var(--muted);
@@ -552,7 +560,7 @@ body.readonly .stepper button, body.readonly .have-btn, body.readonly .quiet-mis
 body.readonly .pack-item, body.readonly .fab, body.readonly .pack-tools .btn[data-action="pack-reset"],
 body.readonly #sheetActions .btn { opacity: .45; }
 
-/* not yet confirmed by the sheet */
+/* not yet confirmed by the repository */
 .item.pending, .pack-item.pending { position: relative; }
 .item.pending::after, .pack-item.pending::after {
   content: '⏳'; position: absolute; top: 6px; inset-inline-end: 8px; font-size: 11px; opacity: .8;
@@ -568,12 +576,7 @@ body.readonly #sheetActions .btn { opacity: .45; }
 .sync-issues li { background: var(--surface2); border-radius: 10px; padding: 8px 10px; display: grid; gap: 2px; }
 .si-meta { font-size: 11.5px; color: var(--faint); }
 .si-msg { font-size: 13px; }
-.gis-status { font-size: 13px; margin: 6px 0; }
-.gis-status.gis-blocked { color: var(--danger); font-weight: 700; }
-.gis-status.gis-ready { color: var(--ok); }
+.chk-status { font-size: 13px; margin: 6px 0; }
+.chk-status.chk-blocked { color: var(--danger); font-weight: 700; }
+.chk-status.chk-ready { color: var(--ok); }
 .cp-suggest { color: var(--warn); font-weight: 700; }
-.test-card { border-style: dashed; }
-.test-panel { margin-top: 10px; padding: 10px; border-radius: 12px; background: var(--surface2); }
-.test-msg { font-size: 13px; margin-top: 8px; }
-.test-msg.test-ok { color: var(--ok); font-weight: 700; }
-.test-msg.test-fail { color: var(--danger); font-weight: 700; }

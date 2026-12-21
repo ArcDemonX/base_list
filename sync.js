@@ -1,111 +1,105 @@
 'use strict';
-// ── GOOGLE SHEETS SYNC (opt-in) ───────────────────────────────────────────────
-// One private spreadsheet is the source of truth. Every change is a row appended to its "Ops" tab
-// (format and rules: ops.js and INSTINCT.md). This file holds the Google sign-in, the Sheets API calls,
-// the write queue and the sync status. app.js calls into it from its synced-mode branches.
+// ── GITHUB SYNC (opt-in) ──────────────────────────────────────────────────────
+// One file in a PRIVATE GitHub repository is the source of truth: ops.jsonl. Every change, from the
+// app or from an assistant (Instinct), is one JSON line appended at the end (format and rules: ops.js
+// and INSTINCT.md). This file holds the GitHub API calls, the write queue and the sync status.
+// app.js calls into it from its synced-mode branches.
+//
+// How a write stays safe with several writers: GitHub's contents API replaces the whole file, but only
+// if we send the "sha" (version id) of the file we read. If someone else wrote in between, GitHub
+// refuses (409), we re-read, put our lines after theirs and try again. Nobody's line is ever lost.
 //
 // Security rules kept here:
-// - Scope is drive.file: the app can only open spreadsheets it created or that you picked in Google Picker.
-// - The access token is kept in memory only. It is never written to localStorage, a URL, a backup or a cache.
+// - Only a fine-grained token (github_pat_…) is accepted; it should be limited to the one data repo,
+//   with Contents read/write and nothing else. It is stored on this device only (localStorage), never
+//   in the site, the repo, a URL, a backup file or the service-worker cache.
+// - Public repositories are refused, so the list can't be published by mistake.
 // - API responses are never cached by the service worker (it ignores cross-origin requests).
 //   The last synced list (not the raw response) is kept in localStorage only so it can be shown read-only offline.
 
-const SYNC_SCOPE = 'https://www.googleapis.com/auth/drive.file';
-const SHEETS_API = 'https://sheets.googleapis.com/v4/spreadsheets';
-const GIS_SRC = 'https://accounts.google.com/gsi/client';
-const GAPI_SRC = 'https://apis.google.com/js/api.js';
-const SK = { cfg: 'base-inv-sync-cfg-v1', cache: 'base-inv-sync-cache-v1' };
-const OPS_TAB = BaseOps.TAB;
+const GH_API = 'https://api.github.com';
+const LOG_PATH = 'ops.jsonl';
+const SITE_REPO = 'arcdemonx/base_list';           // this public site: never a data destination
+const SK = { cfg: 'base-inv-sync-cfg-v2', cache: 'base-inv-sync-cache-v2' };
+const LOG_HEADER = JSON.stringify({ format: 'base-gear-ops', v: '1',
+  rule: 'Append-only: add one JSON line per change at the end. Never edit, reorder or delete lines. See README.md.' });
 
 const SYNC = {
   on: false,
-  cfg: { clientId: '', apiKey: '', sheetId: '', sheetName: '' },
-  token: '', tokenExp: 0, tokenClient: null, tokenWaiters: [], tokenBusy: false,
-  rows: [], state: null, syncedAt: 0, lastDay: 0,
+  cfg: { repo: '', token: '', branch: '', connected: false, check: '' },
+  file: null,              // { text, sha } of ops.jsonl as last read or written
+  lines: [], rows: [], state: null, syncedAt: 0, lastDay: 0,
   status: 'idle',          // idle | auth | loading | ok | saving | offline | error
   error: '',
   pending: [],             // [{ op, held, sent, timer }] in the order they will be appended
   sending: false,
-  uncertain: [],           // [{ op, tries }] appends that failed mid-flight: may or may not be in the sheet
+  uncertain: [],           // [{ op, tries }] writes that failed mid-flight: may or may not be in the file
   seenIssues: 0,
   tamper: false,
   compacting: false,       // this device is running "compact log"
+  checking: false,
+  notice: '',
 };
-
-// ── redirect sign-in (for browsers where Google's popup can't hand the sign-in back, e.g. IronFox) ──
-// Opt-in (Settings → Sign-in method). The app's own tab goes to Google and comes back to this page with
-// the token in the address after "#". That part is never sent to any server; it is read and removed from
-// the address immediately, before anything else runs, and the token is then kept in memory only.
-const REDIRECT_KEY = 'base-inv-oauth-redirect';   // sessionStorage: one-time state + what to do after returning
-const redirectUri = () => location.origin + location.pathname.replace(/index\.html$/, '');
-
-(function takeRedirectReply() {
-  const h = location.hash || '';
-  if (!/[#&](access_token|error)=/.test(h)) return;
-  const p = new URLSearchParams(h.slice(1));
-  history.replaceState(null, '', location.pathname + location.search);
-  let saved = null;
-  try { saved = JSON.parse(sessionStorage.getItem(REDIRECT_KEY) || 'null'); sessionStorage.removeItem(REDIRECT_KEY); } catch {}
-  // the reply must answer the request this tab made in the last 10 minutes
-  if (!saved || !p.get('state') || p.get('state') !== saved.state || Date.now() - saved.at > 600000) { SYNC.redirect = { error: 'redirect_state' }; return; }
-  if (p.get('error')) { SYNC.redirect = { error: p.get('error'), intent: saved.intent }; return; }
-  if (!(p.get('scope') || '').split(' ').includes(SYNC_SCOPE)) { SYNC.redirect = { error: 'scope', intent: saved.intent }; return; }
-  SYNC.token = p.get('access_token') || '';
-  SYNC.tokenExp = Date.now() + (Number(p.get('expires_in')) || 3600) * 1000 - 60000;
-  SYNC.redirect = { intent: saved.intent };
-})();
-
-function startRedirect(intent) {
-  const b = new Uint8Array(16);
-  crypto.getRandomValues(b);
-  const state = [...b].map(x => x.toString(16).padStart(2, '0')).join('');
-  try { sessionStorage.setItem(REDIRECT_KEY, JSON.stringify({ state, intent, at: Date.now() })); } catch {}
-  const q = new URLSearchParams({ client_id: SYNC.cfg.clientId, redirect_uri: redirectUri(), response_type: 'token',
-    scope: SYNC_SCOPE, state, include_granted_scopes: 'false' });
-  location.assign('https://accounts.google.com/o/oauth2/v2/auth?' + q);
-}
-
-// After coming back from Google: carry on with what the tap was for
-function syncAfterRedirect() {
-  const r = SYNC.redirect;
-  if (!r) return;
-  SYNC.redirect = null;
-  if (r.error) { noticeDialog(t('sync_auth_fail'), authErrorText(new Error(r.error))); return; }
-  const next = {
-    create: () => syncCreate(), pick: () => syncPick(), compact: () => syncCompact(false), 'compact-resume': () => syncCompact(true),
-    unfreeze: () => syncUnfreeze(), 'test-create': () => syncTestCreate(), 'test-bump': () => syncTestBump(),
-  }[r.intent];
-  if (SYNC.on) syncRefresh(true);
-  if (next) next();
-}
 
 // ── config + cache ──
 function syncLoadCfg() {
   SYNC.cfg = { ...SYNC.cfg, ...readJSON(SK.cfg, {}) };
-  SYNC.on = !!SYNC.cfg.sheetId;
+  SYNC.on = !!(SYNC.cfg.connected && SYNC.cfg.repo && SYNC.cfg.token);
 }
 function syncSaveCfg() {
   try { localStorage.setItem(SK.cfg, JSON.stringify(SYNC.cfg)); } catch {}
 }
 function syncWriteCache() {
   if (!SYNC.state) return;
-  const data = { sheetId: SYNC.cfg.sheetId, syncedAt: SYNC.syncedAt, view: BaseOps.view(SYNC.state), issues: SYNC.state.issues.length };
+  const data = { repo: SYNC.cfg.repo, syncedAt: SYNC.syncedAt, view: BaseOps.view(SYNC.state), issues: SYNC.state.issues.length };
   try { localStorage.setItem(SK.cache, JSON.stringify(data)); } catch {}
 }
 
+// The old Google Sheets version kept its settings under v1 keys. Move its last synced list onto this
+// device (so nothing is lost), then delete every Google setting the app had stored.
+function migrateFromSheets() {
+  let moved = 0;
+  try {
+    const old = readJSON('base-inv-sync-cfg-v1', null);
+    const cache = readJSON('base-inv-sync-cache-v1', null);
+    if (old && old.sheetId && cache && cache.sheetId === old.sheetId && cache.view && Array.isArray(cache.view.items)) {
+      const v = cache.view;
+      [K.items, K.cats, K.pinned, K.pack].forEach(k => {
+        const cur = localStorage.getItem(k);
+        if (cur !== null) localStorage.setItem(k + '.before-sync', cur);
+      });
+      localStorage.setItem(K.items, JSON.stringify(normalizeItems(v.items)));
+      localStorage.setItem(K.cats, JSON.stringify(v.cats || []));
+      localStorage.setItem(K.pinned, JSON.stringify(v.pinned || []));
+      localStorage.setItem(K.pack, JSON.stringify({ done: (v.pack && v.pack.done) || [], prev: {} }));
+      moved = v.items.length || -1;
+    }
+    ['base-inv-sync-cfg-v1', 'base-inv-sync-cache-v1', 'base-inv-sync-test-v1'].forEach(k => localStorage.removeItem(k));
+    sessionStorage.removeItem('base-inv-oauth-redirect');
+  } catch {}
+  return moved;
+}
+
 function syncInit() {
+  const moved = migrateFromSheets();
+  if (moved) { load(); SYNC.notice = t('sync_migrated', Math.max(moved, 0)); }
   syncLoadCfg();
-  if (SYNC.cfg.clientId && SYNC.cfg.authMode !== 'redirect') loadGis().catch(() => {});   // redirect sign-in doesn't use Google's script
   if (!SYNC.on) return;
   const cache = readJSON(SK.cache, null);
-  if (cache && cache.sheetId === SYNC.cfg.sheetId && cache.view) {
+  if (cache && cache.repo === SYNC.cfg.repo && cache.view) {
     SYNC.syncedAt = cache.syncedAt || 0;
     SYNC.seenIssues = cache.issues || 0;
     applyView(cache.view);
   } else {
     applyView({ items: [], cats: [], pinned: [], pack: { done: [], prev: {} }, lastDay: 0 });
   }
-  SYNC.status = navigator.onLine ? 'auth' : 'offline';
+  SYNC.status = navigator.onLine ? 'loading' : 'offline';
+}
+
+// After the app has drawn itself: say what happened at start-up and load the list
+function syncAfterInit() {
+  if (SYNC.notice) { noticeDialog(t('sync_migrated_t'), SYNC.notice); SYNC.notice = ''; }
+  if (SYNC.on && navigator.onLine) syncRefresh(true);
 }
 
 function syncBindEvents() {
@@ -118,8 +112,7 @@ function syncBindEvents() {
 function syncWake() {
   if (!SYNC.on) return;
   if (!navigator.onLine) { setSyncStatus('offline'); return; }
-  if (tokenValid()) syncRefresh(false);
-  else setSyncStatus('auth');
+  syncRefresh(false);
 }
 
 function applyView(v) {
@@ -130,7 +123,7 @@ function applyView(v) {
   SYNC.lastDay = v.lastDay || 0;
 }
 
-// What the UI shows: the replayed sheet plus our own not-yet-confirmed changes (marked ⏳).
+// What the UI shows: the replayed log plus our own not-yet-confirmed changes (marked ⏳).
 function syncApplyDisplay() {
   if (!SYNC.state) return;
   const ops = SYNC.pending.map(p => p.op);
@@ -158,7 +151,7 @@ function setSyncStatus(s, err) {
 }
 
 function syncCanWrite() {
-  return SYNC.on && navigator.onLine && SYNC.status !== 'offline' && SYNC.status !== 'error' &&
+  return SYNC.on && navigator.onLine && !['offline', 'error', 'auth'].includes(SYNC.status) &&
     !SYNC.compacting && !(SYNC.state && SYNC.state.frozen);
 }
 
@@ -183,12 +176,13 @@ function renderSyncBar() {
   let cls = 'ok', html;
   if (SYNC.compacting) { cls = 'busy'; html = `🧹 <span>${t('cp_running')}</span>`; }
   else if (SYNC.state && SYNC.state.frozen && SYNC.status !== 'offline') {
+    // only a log.freeze line written by an older app version can cause this
     cls = 'err';
-    html = `🧹 <span>${t('cp_interrupted')}</span><button class="sb-btn" data-action="sync-compact-resume">${t('cp_resume')}</button><button class="sb-btn" data-action="sync-unfreeze">${t('cp_cancel')}</button>`;
+    html = `⏸ <span>${t('cp_frozen')}</span><button class="sb-btn" data-action="sync-unfreeze">${t('cp_cancel')}</button>`;
   }
   else if (SYNC.status === 'offline') { cls = 'off'; html = `📴 <b>${t('sync_st_offline')}</b><span>${when ? t('sync_from_time', when) : ''}</span>`; }
   else if (SYNC.status === 'error') { cls = 'err'; html = `⚠️ <span>${esc(SYNC.error || t('sync_error'))}</span><button class="sb-btn" data-action="sync-connect">${t('sync_retry')}</button>`; }
-  else if (SYNC.status === 'auth') { cls = 'auth'; html = `🔑 <span>${t('sync_st_auth')}${when ? ` · ${t('sync_from_time', when)}` : ''}</span><button class="sb-btn" data-action="sync-connect">${t('sync_connect_btn')}</button>`; }
+  else if (SYNC.status === 'auth') { cls = 'auth'; html = `🔑 <span>${t('sync_st_auth')}${when ? ` · ${t('sync_from_time', when)}` : ''}</span><button class="sb-btn" data-action="sync-settings">${t('sync_settings_btn')}</button>`; }
   else if (busy || SYNC.status === 'saving') { cls = 'busy'; html = `⏳ <span>${t('sync_st_saving')}</span>`; }
   else if (SYNC.status === 'loading') { cls = 'busy'; html = `⏳ <span>${t('sync_st_loading')}</span>`; }
   else html = `☁️ <span>${t('sync_st_ok', when)}</span>`;
@@ -197,183 +191,167 @@ function renderSyncBar() {
   el.innerHTML = html;
 }
 
-// ── Google sign-in (token kept in memory only) ──
-const scripts = {};
-function loadScript(src) {
-  if (!scripts[src]) {
-    scripts[src] = new Promise((resolve, reject) => {
-      const s = document.createElement('script');
-      s.src = src; s.async = true; s.onload = resolve;
-      s.onerror = () => { delete scripts[src]; reject(new Error('load ' + src)); };
-      document.head.appendChild(s);
-    });
-  }
-  return scripts[src];
+// ── GitHub API ──
+// UTF-8 safe base64 (the list is in Hebrew; plain btoa() only handles Latin-1)
+function b64encode(str) {
+  const bytes = new TextEncoder().encode(str);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
 }
-const gisReady = () => !!(window.google && google.accounts && google.accounts.oauth2);
-
-// Google's sign-in script can be blocked by privacy browsers (IronFox, Brave, uBlock Origin lists
-// that hide "Sign in with Google"). Blockers sometimes swap in an empty script, so "loaded" isn't enough:
-// the google.accounts.oauth2 object has to exist.
-let gisState = 'idle';   // idle | loading | ready | blocked
-function loadGis() {
-  if (gisReady()) { gisState = 'ready'; return Promise.resolve(); }
-  gisState = 'loading';
-  return loadScript(GIS_SRC).then(
-    () => { if (gisReady()) { gisState = 'ready'; return; } gisState = 'blocked'; delete scripts[GIS_SRC]; throw new Error('gis-blocked'); },
-    () => { gisState = 'blocked'; throw new Error('gis-blocked'); },
-  ).finally(() => { if (S.view === 'settings') renderSettings(); });
-}
-const timeout = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('gis-slow')), ms))]);
-
-// Readable reason for a failed sign-in (codes come from Google Identity Services or from loadGis)
-function authErrorText(e) {
-  const m = (e && e.message) || '';
-  if (m === 'gis-blocked') return t('sync_gis_blocked');
-  if (m === 'gis-slow') return t('sync_gis_slow');
-  if (m === 'popup_failed_to_open') return t('sync_popup_blocked');
-  if (m === 'popup_closed') return t('sync_auth_cancel');
-  if (m === 'popup_stuck') return t('sync_popup_stuck');
-  if (m === 'redirect_state') return t('sync_redirect_state');
-  if (m === 'access_denied') return t('sync_access_denied');
-  if (m === 'no-client') return t('sync_cfg_bad');
-  return t('sync_auth_fail') + (m && m !== 'auth' ? ` (${m})` : '');
-}
-const tokenValid = () => !!SYNC.token && Date.now() < SYNC.tokenExp;
-
-function settleToken(err) {
-  SYNC.tokenBusy = false;
-  SYNC.tokenWaiters.splice(0).forEach(w => (err ? w.reject(err) : w.resolve(SYNC.token)));
+function b64decode(b64) {
+  const bin = atob(String(b64 || '').replace(/\s/g, ''));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
 }
 
-// Must run inside a tap/keypress handler: browsers only allow the Google popup from a user gesture.
-// intent: what to continue with if this sign-in goes through a redirect (see syncAfterRedirect)
-function requestToken(intent) {
-  if (tokenValid()) return Promise.resolve(SYNC.token);
-  if (SYNC.cfg.authMode === 'redirect') {
-    if (!SYNC.cfg.clientId) return Promise.reject(new Error('no-client'));
-    if (!intent) return Promise.reject(Object.assign(new Error('auth'), { auth: true }));
-    // leaving the page drops edits that haven't reached the sheet yet: never do that silently
-    const unsent = SYNC.pending.length || (SYNC.sending ? 1 : 0);
-    if (unsent && !confirm(t('sync_redirect_unsent', unsent))) return Promise.reject(new Error('cancelled'));
-    startRedirect(intent);
-    return new Promise(() => {});   // this page is leaving for Google
-  }
-  const wait = new Promise((resolve, reject) => SYNC.tokenWaiters.push({ resolve, reject }));
-  if (SYNC.tokenBusy) return wait;
-  if (!SYNC.cfg.clientId) { settleToken(new Error('no-client')); return wait; }
-  SYNC.tokenBusy = true;
-  if (gisReady()) openGooglePopup();
-  // Not loaded yet: wait briefly. Browsers keep a tap "fresh" for about 5 seconds, so the popup is still allowed.
-  else timeout(loadGis(), 3500).then(openGooglePopup, e => settleToken(e));
-  return wait;
-}
-
-function openGooglePopup() {
-  if (!SYNC.tokenClient) {
-    SYNC.tokenClient = google.accounts.oauth2.initTokenClient({
-      client_id: SYNC.cfg.clientId,
-      scope: SYNC_SCOPE,
-      callback: resp => {
-        if (!resp || resp.error) return settleToken(new Error((resp && resp.error) || 'auth'));
-        if (!google.accounts.oauth2.hasGrantedAllScopes(resp, SYNC_SCOPE)) return settleToken(new Error('scope'));
-        SYNC.token = resp.access_token;
-        SYNC.tokenExp = Date.now() + (Number(resp.expires_in) || 3600) * 1000 - 60000;
-        settleToken(null);
-      },
-      // closing a window that sat open for a while usually means it went blank (scripts blocked on accounts.google.com)
-      error_callback: e => {
-        const type = (e && e.type) || 'popup';
-        settleToken(new Error(type === 'popup_closed' && Date.now() - SYNC.tokenStart > 8000 ? 'popup_stuck' : type));
-      },
-    });
-  }
-  SYNC.tokenStart = Date.now();
-  try { SYNC.tokenClient.requestAccessToken({ prompt: '' }); }
-  catch (e) { settleToken(e); }
-}
-
-function syncConnect() {
-  if (!navigator.onLine) { setSyncStatus('offline'); toast(t('sync_offline_ro')); return; }
-  requestToken('sync').then(() => syncRefresh(true), e => toast(authErrorText(e)));
-}
-
-// ── Sheets API ──
-async function api(path, { method = 'GET', body, query } = {}) {
-  if (!tokenValid()) throw Object.assign(new Error('auth'), { auth: true });
+async function gh(path, { method = 'GET', body, token = SYNC.cfg.token } = {}) {
+  if (!token) throw Object.assign(new Error('auth'), { auth: true });
   if (!navigator.onLine) throw Object.assign(new Error('offline'), { net: true });
-  const url = SHEETS_API + path + (query ? '?' + new URLSearchParams(query) : '');
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), 20000);
   let res;
   try {
-    res = await fetch(url, {
-      method, cache: 'no-store', signal: ctl.signal,
-      headers: { Authorization: 'Bearer ' + SYNC.token, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+    res = await fetch(GH_API + path, {
+      method, cache: 'no-store', signal: ctl.signal, credentials: 'omit',
+      headers: { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28',
+        ...(body ? { 'Content-Type': 'application/json' } : {}) },
       body: body ? JSON.stringify(body) : undefined,
     });
   } catch {
     throw Object.assign(new Error('network'), { net: true });
   } finally { clearTimeout(timer); }
-  if (res.status === 401) { SYNC.token = ''; throw Object.assign(new Error('auth'), { auth: true }); }
   let data = null;
   try { data = await res.json(); } catch {}
-  if (!res.ok) throw Object.assign(new Error((data && data.error && data.error.message) || 'HTTP ' + res.status), { status: res.status });
-  return data;
+  if (res.ok) return data;
+  const msg = (data && data.message) || 'HTTP ' + res.status;
+  if (res.status === 401) throw Object.assign(new Error('auth'), { auth: true, status: 401 });
+  // the file changed since we read it (or appeared meanwhile): re-read and retry
+  if (res.status === 409 || (res.status === 422 && /sha/i.test(msg))) throw Object.assign(new Error(msg), { conflict: true, status: res.status });
+  if (res.status === 403 && res.headers.get('x-ratelimit-remaining') === '0') throw Object.assign(new Error(t('sync_rate')), { status: 403 });
+  throw Object.assign(new Error(msg), { status: res.status });
 }
-const sheetPath = (id, a1) => `/${encodeURIComponent(id)}/values/${encodeURIComponent(a1)}`;
+const repoPath = (repo = SYNC.cfg.repo) => '/repos/' + repo.split('/').map(encodeURIComponent).join('/');
+const filePath = p => p.split('/').map(encodeURIComponent).join('/');
 
-// fromRow is a sheet row number; row 1 is the header
-async function readRows(id, fromRow, tab = OPS_TAB) {
-  const d = await api(sheetPath(id, `${tab}!A${fromRow}:G`), { query: { valueRenderOption: 'UNFORMATTED_VALUE', majorDimension: 'ROWS' } });
-  return (d && d.values) || [];
+// → { text, sha } or null if the file doesn't exist
+async function readFile(path) {
+  const branch = SYNC.cfg.branch;
+  let d;
+  try { d = await gh(`${repoPath()}/contents/${filePath(path)}${branch ? '?ref=' + encodeURIComponent(branch) : ''}`); }
+  catch (e) { if (e.status === 404) return null; throw e; }
+  if (!d || Array.isArray(d) || d.type !== 'file') throw new Error(t('sync_not_file', path));
+  // files over 1 MB come without content: fetch them as a git blob (up to 100 MB)
+  if (d.encoding !== 'base64' || (!d.content && d.size > 0)) d = { ...d, ...(await gh(`${repoPath()}/git/blobs/${d.sha}`)) };
+  return { text: b64decode(d.content), sha: d.sha };
 }
 
-// The only write the app ever makes to the Ops tab: append rows as RAW values (never parsed as formulas).
-function appendOps(id, ops, tab = OPS_TAB) {
-  return api(sheetPath(id, `${tab}!A:G`) + ':append', {
-    method: 'POST',
-    query: { valueInputOption: 'RAW', insertDataOption: 'INSERT_ROWS' },
-    body: { majorDimension: 'ROWS', values: ops.map(BaseOps.makeRow) },
-  });
+// Whole-file write. With sha: only if the file is still exactly that version. Without: only if it doesn't exist yet.
+async function putFile(path, text, sha, message) {
+  const body = { message, content: b64encode(text), ...(SYNC.cfg.branch ? { branch: SYNC.cfg.branch } : {}), ...(sha ? { sha } : {}) };
+  const d = await gh(`${repoPath()}/contents/${filePath(path)}`, { method: 'PUT', body });
+  return d.content.sha;
 }
 
-const rowSig = r => BaseOps.HEADERS.map((_, i) => (r && r[i] != null ? String(r[i]) : '')).join('\u0001');
-// After "compact log", Ops is a new tab that starts with a checkpoint: a replaced log, not a hand edit.
-const replacedLog = (old, rows) => !!(rows[0] && String(rows[0][4]).trim() === 'checkpoint.begin' && rowSig(rows[0]) !== rowSig(old[0]));
+// ── the log file: ops.jsonl ──
+// Line 1 is the header. Every other line is one change:
+// {"v":"1","op_id":"…","ts":"…","source":"…","action":"…","item_id":"…","payload":{…}}
+// Line numbers double as the "row" numbers BaseOps reports (line 2 = first change).
+const opToLine = op => JSON.stringify({ v: BaseOps.FORMAT, op_id: op.opId, ts: op.ts, source: op.source, action: op.action, item_id: op.key || '', payload: op.payload || {} });
+
+function lineToCells(line) {
+  if (!line.trim()) return [];
+  let o;
+  try { o = JSON.parse(line); } catch { o = null; }
+  if (!o || typeof o !== 'object' || Array.isArray(o)) return ['1', '', '', '', '', '', ''];   // reported as an invalid line
+  const p = o.payload;
+  return [o.v == null ? '' : String(o.v), o.op_id, o.ts, o.source, o.action, o.item_id == null ? '' : o.item_id,
+    typeof p === 'string' ? p : JSON.stringify(p == null ? {} : p)].map(x => (x == null ? '' : String(x)));
+}
+
+function splitLines(text) {
+  const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
+  while (lines.length && lines[lines.length - 1] === '') lines.pop();
+  return lines;
+}
+function headerOk(line) {
+  try { const h = JSON.parse(line); return !!h && h.format === 'base-gear-ops' && String(h.v) === BaseOps.FORMAT; } catch { return false; }
+}
+function parseLog(text) {
+  const lines = splitLines(text);
+  if (lines.length && !headerOk(lines[0])) throw new Error(t('sync_bad_header'));
+  return { lines, rows: lines.slice(1).map(lineToCells) };
+}
+const firstAction = lines => { try { return JSON.parse(lines[1]).action; } catch { return ''; } };
+// After "compact log", the file starts over with a checkpoint: a replaced log, not a hand edit.
+const replacedLog = (old, lines) => firstAction(lines) === 'checkpoint.begin' && lines[1] !== old[1];
+const isPrefix = (a, b) => a.length <= b.length && a.every((l, i) => l === b[i]);
+
+// Take a version of the file as the current one. Returns false for a stale read (older than what we have).
+function adoptText(text, sha) {
+  const { lines, rows } = parseLog(text);
+  const old = SYNC.lines;
+  if (SYNC.file && old.length) {
+    if (sha === SYNC.file.sha) { SYNC.syncedAt = Date.now(); syncWriteCache(); return true; }
+    if (lines.length < old.length && isPrefix(lines, old)) return false;      // GitHub served an older copy for a moment
+    // lines already seen must still be there, unchanged and in the same order
+    if (!isPrefix(old, lines) && !replacedLog(old, lines)) SYNC.tamper = true;
+  }
+  SYNC.file = { text, sha };
+  SYNC.lines = lines;
+  SYNC.rows = rows;
+  SYNC.state = BaseOps.replay(rows);
+  SYNC.syncedAt = Date.now();
+  syncWriteCache();
+  return true;
+}
+
+const commitMsg = ops => 'app: ' + (ops.length === 1 ? `${ops[0].action}${ops[0].key ? ' ' + ops[0].key : ''}` : `${ops.length} changes`);
+
+// The only way the app adds to the log: our lines go after everything already there.
+async function appendOps(ops) {
+  const add = ops.map(opToLine).join('\n') + '\n';
+  for (let attempt = 0; attempt < 6; attempt++) {
+    if (!SYNC.file) {
+      const f = await readFile(LOG_PATH);
+      if (!f) throw Object.assign(new Error(t('sync_no_file')), { status: 404 });
+      adoptText(f.text, f.sha);
+    }
+    const base = SYNC.file.text;
+    const text = base + (base && !base.endsWith('\n') ? '\n' : '') + add;
+    try {
+      const sha = await putFile(LOG_PATH, text, SYNC.file.sha, commitMsg(ops));
+      adoptText(text, sha);          // GitHub confirmed it committed exactly this text
+      return;
+    } catch (e) {
+      if (!e.conflict) throw e;
+      SYNC.file = null;              // someone else (e.g. Instinct) wrote first: re-read, then add after their lines
+      await sleep(250 * (attempt + 1));
+    }
+  }
+  throw new Error(t('sync_busy'));
+}
 
 // ── refresh ──
 let refreshing = null;
-function syncRefresh(full) {
-  if (!refreshing) refreshing = doRefresh(full).finally(() => { refreshing = null; });
+function syncRefresh() {
+  if (!refreshing) refreshing = doRefresh().finally(() => { refreshing = null; });
   return refreshing;
 }
 
-async function doRefresh(full) {
+async function doRefresh() {
   if (!SYNC.on) return false;
-  if (!tokenValid()) { setSyncStatus(navigator.onLine ? 'auth' : 'offline'); return false; }
-  const id = SYNC.cfg.sheetId;
-  if (!SYNC.state) setSyncStatus('loading');
+  if (!SYNC.cfg.token) { setSyncStatus('auth'); return false; }
+  const repo = SYNC.cfg.repo;
+  if (!SYNC.state || SYNC.status === 'auth' || SYNC.status === 'error') setSyncStatus('loading');
   try {
-    const old = SYNC.rows, n = old.length;
-    let rows;
-    if (full || !SYNC.state || !n) {
-      rows = await readRows(id, 2);
-      // rows already seen must still be there, unchanged and in the same order
-      if (SYNC.state && n && !replacedLog(old, rows) && !old.every((r, i) => rowSig(r) === rowSig(rows[i]))) SYNC.tamper = true;
-    } else {
-      // re-read from our last known row: if it moved or changed, the tab was edited by hand
-      const more = await readRows(id, n + 1);
-      if (more.length && rowSig(more[0]) === rowSig(old[n - 1])) rows = old.slice(0, n - 1).concat(more);
-      else { rows = await readRows(id, 2); if (!replacedLog(old, rows)) SYNC.tamper = true; }
-    }
-    if (id !== SYNC.cfg.sheetId) return false;   // disconnected meanwhile
-    SYNC.rows = rows;
-    SYNC.state = BaseOps.replay(rows);
-    SYNC.syncedAt = Date.now();
-    syncWriteCache();
+    const f = await readFile(LOG_PATH);
+    if (!f) throw Object.assign(new Error(t('sync_no_file')), { status: 404 });
+    if (repo !== SYNC.cfg.repo || !SYNC.on) return false;   // disconnected meanwhile
+    adoptText(f.text, f.sha);
     SYNC.status = 'ok';
-    resolveSent(full);
+    resolveSent();
     resolveUncertain();
     reportOtherIssues();
     syncRender();
@@ -388,11 +366,13 @@ async function doRefresh(full) {
 function syncFail(e) {
   if (e.net) setSyncStatus('offline');
   else if (e.auth) setSyncStatus('auth');
+  else if (e.status === 404 && e.message !== 'Not Found') setSyncStatus('error', e.message);
   else if (e.status === 403 || e.status === 404) setSyncStatus('error', t('sync_no_access'));
   else setSyncStatus('error', e.message);
 }
 
 // ── write queue ──
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 function newOpId() {
   const b = new Uint8Array(6);
   crypto.getRandomValues(b);
@@ -402,14 +382,12 @@ function newOp(action, key, payload) {
   return { opId: newOpId(), ts: new Date().toISOString(), source: 'app', action, key: key == null ? '' : String(key), payload: payload || {} };
 }
 
-// Called at the start of a tap that will change shared data. Opens Google sign-in while we still
-// have the user gesture. Returns false if the list is read-only right now.
+// Called at the start of a tap that will change shared data. Returns false if the list is read-only right now.
 function syncPrepare() {
   if (!navigator.onLine || SYNC.status === 'offline') { toast(t('sync_offline_ro')); return false; }
   if (SYNC.compacting || (SYNC.state && SYNC.state.frozen)) { toast(t('cp_paused')); return false; }
+  if (!SYNC.cfg.token || SYNC.status === 'auth') { toast(t('sync_st_auth')); return false; }
   if (SYNC.status === 'error') { toast(SYNC.error || t('sync_error')); return false; }
-  if (!tokenValid() && SYNC.cfg.authMode === 'redirect') { toast(t('sync_tap_sync')); return false; }
-  if (!tokenValid() && !SYNC.tokenBusy) requestToken().catch(() => {});
   return true;
 }
 
@@ -427,7 +405,7 @@ function syncUndo(op) {
   return syncWrite([newOp('op.undo', '', { ref: op.opId })]);
 }
 
-// +/− taps on one item are merged for a moment into a single qty.add row
+// +/− taps on one item are merged for a moment into a single qty.add line
 function syncQty(id, d) {
   if (!syncPrepare()) return;
   const key = String(id);
@@ -453,25 +431,25 @@ async function pumpQueue() {
   if (!batch.length) return;
   SYNC.sending = true;
   setSyncStatus('saving');
-  let appended = false;
   try {
-    if (!tokenValid()) await requestToken();
-    await appendOps(SYNC.cfg.sheetId, batch.map(p => p.op));
-    appended = true;
-    batch.forEach(p => { p.sent = true; });
     if (refreshing) await refreshing;
-    await syncRefresh(false);           // read back and check every op we just wrote
+    await appendOps(batch.map(p => p.op));
+    batch.forEach(p => { p.sent = true; });
+    SYNC.status = 'ok';
+    resolveSent();                      // replay the committed file and check every op we just wrote
+    reportOtherIssues();
   } catch (e) {
     const drop = new Set(batch);
     SYNC.pending = SYNC.pending.filter(p => !drop.has(p));
-    if (!appended && (e.net || e.name === 'AbortError')) {
-      // the request may or may not have reached Google: don't claim either way until we can look
+    if (e.net || e.name === 'AbortError') {
+      // the request may or may not have reached GitHub: don't claim either way until we can look
       batch.forEach(p => SYNC.uncertain.push({ op: p.op, tries: 0 }));
+      SYNC.file = null;
       toast(t('sync_not_saved_net'));
       setSyncStatus('offline');
-    } else if (!appended) {
-      toast(e.status ? t('sync_not_saved_err', e.message) : t('sync_not_saved_auth') + ' — ' + authErrorText(e));
-      if (e.status) syncFail(e);
+    } else {
+      toast(e.auth ? t('sync_not_saved_auth') : t('sync_not_saved_err', e.message));
+      syncFail(e);
     }
   } finally {
     SYNC.sending = false;
@@ -480,20 +458,19 @@ async function pumpQueue() {
   if (SYNC.pending.some(p => !p.held && !p.sent)) pumpQueue();
 }
 
-// After a refresh: every op we appended must show up in the replay. Report what happened to it.
-function resolveSent(fullRead) {
+// After a read or write: every op we appended must show up in the replay. Report what happened to it.
+function resolveSent() {
   const st = SYNC.state;
   const keep = [];
   const problems = [];
   SYNC.pending.forEach(p => {
     if (!p.sent) { keep.push(p); return; }
     const rec = st.log[p.op.opId];
-    if (!rec) { if (fullRead) problems.push(t('sync_unverified')); else keep.push(p); return; }
+    if (!rec) { problems.push(t('sync_unverified')); return; }
     if (rec.status === 'applied') { if (rec.warn) toast(describeWarn(rec)); }
     else if (rec.status !== 'noop') problems.push(describeResult(rec));
   });
   SYNC.pending = keep;
-  if (keep.some(p => p.sent) && !fullRead) setTimeout(() => syncRefresh(true), 0);
   if (problems.length) noticeDialog(t('cf_title'), problems.join('\n'));
 }
 
@@ -549,24 +526,56 @@ function describeWarn(rec) {
   return w.detail;
 }
 
-// ── connect: create a new sheet, or pick one ──
-const README_LINES = [
-  'Base Gear inventory: how this spreadsheet works',
-  'The "Ops" tab is the list. Each row is one change. Current state = all rows replayed top to bottom.',
-  'Only ever APPEND rows to Ops (values.append, valueInputOption RAW). Never sort, edit, insert or delete rows there.',
-  'Columns: v | op_id | ts | source | action | item_id | payload (JSON object).',
-  'Tabs named "Ops archive ..." are old, read-only backups made by "compact log". Never write to them; always use "Ops".',
-  'Full format, actions and rules: https://github.com/ArcDemonX/base_list/blob/master/INSTINCT.md',
-];
+// ── settings: repository + token ──
+const REPO_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/;
+const TOKEN_RE = /^github_pat_[A-Za-z0-9_]{20,}$/;
 
-async function setupOpsTab(id, opsSheetId, addReadme) {
-  await api(sheetPath(id, `${OPS_TAB}!A1:G1`), { method: 'PUT', query: { valueInputOption: 'RAW' }, body: { values: [BaseOps.HEADERS] } });
-  if (addReadme) await api(sheetPath(id, 'README!A1'), { method: 'PUT', query: { valueInputOption: 'RAW' }, body: { values: README_LINES.map(l => [l]) } });
-  // a warning (not a lock) if someone edits the tab by hand in the Sheets UI
-  await api(`/${encodeURIComponent(id)}:batchUpdate`, { method: 'POST', body: { requests: [{ addProtectedRange: { protectedRange: {
-    range: { sheetId: opsSheetId }, warningOnly: true, description: 'Append-only change log. Do not sort, edit or delete rows.' } } }] } });
+// Save the repo and (if typed) a new token, then check them against GitHub. The token field is never
+// filled back in: an empty field keeps the saved token.
+async function syncSaveCreds(repo, token) {
+  repo = repo.trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '').replace(/\/+$/, '');
+  token = token.trim();
+  if (!REPO_RE.test(repo)) { toast(t('sync_repo_bad')); return; }
+  if (repo.toLowerCase() === SITE_REPO) { noticeDialog(t('sync_error'), t('sync_repo_site')); return; }
+  if (token && !TOKEN_RE.test(token)) { noticeDialog(t('sync_error'), t('sync_token_bad')); return; }
+  if (!token && !SYNC.cfg.token) { toast(t('sync_token_missing')); return; }
+  if (repo !== SYNC.cfg.repo) SYNC.cfg.branch = '';
+  SYNC.cfg.repo = repo;
+  if (token) SYNC.cfg.token = token;
+  SYNC.cfg.check = '';
+  syncSaveCfg();
+  await syncCheck();
+  // a new token while connected: start syncing again
+  if (SYNC.on && SYNC.cfg.check === 'ok') syncRefresh();
 }
 
+// Is the repo reachable with this token, and private? → cfg.check: ok | public | auth | missing | net | error
+async function syncCheck() {
+  SYNC.checking = true;
+  if (S.view === 'settings') renderSettings();
+  try {
+    const r = await gh(repoPath());
+    if (!r.private) SYNC.cfg.check = 'public';
+    else { SYNC.cfg.check = 'ok'; SYNC.cfg.branch = r.default_branch || 'main'; }
+  } catch (e) {
+    SYNC.cfg.check = e.net ? 'net' : e.auth ? 'auth' : e.status === 404 ? 'missing' : 'error';
+  }
+  SYNC.checking = false;
+  syncSaveCfg();
+  if (S.view === 'settings') renderSettings();
+  return SYNC.cfg.check === 'ok';
+}
+
+async function syncForgetToken() {
+  const ok = await confirmDialog(t('sync_forget_c'), t('sync_forget_s'), t('sync_forget'));
+  if (!ok) return;
+  if (SYNC.on) await syncDisconnect(true);
+  SYNC.cfg.token = ''; SYNC.cfg.check = '';
+  syncSaveCfg();
+  renderSettings();
+}
+
+// ── connect: start the repo's log from this device's list, or use the list already there ──
 // The local list as ops. A ticked item whose fill can still be undone is replayed as
 // "count before the tick" + pack.check, so unticking after the move still restores it.
 function seedOps() {
@@ -575,11 +584,10 @@ function seedOps() {
   S.cats.forEach(c => ops.push(newOp('cat.add', '', { name: c })));
   S.pinned.forEach(c => ops.push(newOp('cat.pin', '', { name: c, pinned: true })));
   let fresh = Date.now();
-  const keyOf = {};
   S.items.forEach(i => {
     let key = String(i.id);
     if (!BaseOps.ID_RE.test(key) || used.has(key)) { while (used.has(String(fresh))) fresh++; key = String(fresh++); }
-    used.add(key); keyOf[i.id] = key;
+    used.add(key);
     const done = S.pack.done.includes(i.id);
     const prev = S.pack.prev[i.id];
     const refill = done && prev != null && i.qty === i.target && prev < i.target;
@@ -590,35 +598,68 @@ function seedOps() {
   return ops;
 }
 
+const DATA_README = `# Base Gear inventory data (private)
+
+This repository is the shared list for the Base Gear app. Keep it **private**.
+
+- \`ops.jsonl\` is the list. Line 1 is a header; every other line is one change, as a JSON object.
+  Current state = all lines replayed top to bottom.
+- Only ever **append** lines at the end. Never edit, reorder or delete existing lines.
+- To write: GET \`/repos/{owner}/{repo}/contents/ops.jsonl\` (keep its \`sha\`), add your lines at the end,
+  PUT the whole file back (base64) with that \`sha\`. A 409 means someone wrote first: GET again and retry.
+- \`archive/\` holds old logs replaced by "compact log". Read-only; never write there.
+
+Full format, actions and rules: https://github.com/ArcDemonX/base_list/blob/master/INSTINCT.md
+`;
+
 async function withBusy(fn) {
   toast(t('sync_working'));
   try { return await fn(); }
   catch (e) {
     if (e.net) toast(t('sync_offline_ro'));
-    else if (e.auth) toast(authErrorText(e));
+    else if (e.auth) noticeDialog(t('sync_error'), t('sync_token_rejected'));
     else noticeDialog(t('sync_error'), e.message);
   }
 }
 
-async function seedAndSwitch(id, title) {
-  const ops = seedOps();
-  if (ops.length) await appendOps(id, ops);
-  const rows = await readRows(id, 2);
-  const st = BaseOps.replay(rows);
-  const bad = ops.filter(op => !st.log[op.opId] || st.log[op.opId].status !== 'applied');
-  if (bad.length || BaseOps.view(st).items.length !== S.items.length) throw new Error(t('sync_verify_fail'));
-  switchTo(id, title, rows, st);
+async function syncLink() {
+  if (!navigator.onLine) { toast(t('sync_offline_ro')); return; }
+  if (!(await syncCheck())) return;
+  await withBusy(async () => {
+    const f = await readFile(LOG_PATH);
+    const parsed = f ? parseLog(f.text) : null;       // throws on a file that isn't ours
+    if (parsed && parsed.rows.length) {
+      const st = BaseOps.replay(parsed.rows);
+      const ok = await confirmDialog(t('sync_use_c', SYNC.cfg.repo), t('sync_use_s', BaseOps.view(st).items.length, S.items.length), t('sync_use_btn'));
+      if (!ok) return;
+      exportData();
+      switchTo(f.text, f.sha);
+      return;
+    }
+    const ok = await confirmDialog(t('sync_start_c', SYNC.cfg.repo), t('sync_start_s', S.items.length), t('sync_start_btn'));
+    if (!ok) return;
+    exportData();
+    if (!(await readFile('README.md'))) await putFile('README.md', DATA_README, null, 'app: add README').catch(() => {});
+    const ops = seedOps();
+    const text = [LOG_HEADER, ...ops.map(opToLine)].join('\n') + '\n';
+    const sha = await putFile(LOG_PATH, text, f ? f.sha : null, `app: start list (${S.items.length} items)`);
+    // verify: read the committed file back; it must replay to exactly this device's list
+    const back = await readFile(LOG_PATH);
+    const use = back && back.sha === sha ? back.text : text;
+    const st = BaseOps.replay(parseLog(use).rows);
+    const bad = ops.filter(op => !st.log[op.opId] || st.log[op.opId].status !== 'applied');
+    if (bad.length || BaseOps.view(st).items.length !== S.items.length) throw new Error(t('sync_verify_fail'));
+    switchTo(use, sha);
+  });
 }
 
-function switchTo(id, title, rows, st) {
-  SYNC.cfg.sheetId = id;
-  SYNC.cfg.sheetName = title || '';
+function switchTo(text, sha) {
+  SYNC.file = null; SYNC.lines = [];
+  adoptText(text, sha);
+  SYNC.cfg.connected = true;
   syncSaveCfg();
   SYNC.on = true;
-  SYNC.rows = rows;
-  SYNC.state = st;
-  SYNC.syncedAt = Date.now();
-  SYNC.seenIssues = st.issues.length;
+  SYNC.seenIssues = SYNC.state.issues.length;
   SYNC.tamper = false;
   SYNC.pending = []; SYNC.uncertain = [];
   SYNC.status = 'ok';
@@ -627,88 +668,11 @@ function switchTo(id, title, rows, st) {
   toast(t('sync_on'));
 }
 
-async function syncCreate() {
-  try { await requestToken('create'); } catch (e) { noticeDialog(t('sync_auth_fail'), authErrorText(e)); return; }
-  const ok = await confirmDialog(t('sync_create_c'), t('sync_create_s', S.items.length), t('sync_create_btn'));
-  if (!ok) return;
-  exportData();
-  await withBusy(async () => {
-    const ss = await api('', { method: 'POST', body: {
-      properties: { title: t('sync_sheet_title') },
-      sheets: [{ properties: { title: OPS_TAB, gridProperties: { frozenRowCount: 1 } } }, { properties: { title: 'README' } }],
-    } });
-    const opsSheet = ss.sheets.find(s => s.properties.title === OPS_TAB);
-    await setupOpsTab(ss.spreadsheetId, opsSheet.properties.sheetId, true);
-    await seedAndSwitch(ss.spreadsheetId, ss.properties.title);
-  });
-}
-
-async function showPicker() {
-  await loadScript(GAPI_SRC);
-  await new Promise((resolve, reject) => gapi.load('picker', { callback: resolve, onerror: reject }));
-  return new Promise(resolve => {
-    const view = new google.picker.DocsView(google.picker.ViewId.SPREADSHEETS)
-      .setMode(google.picker.DocsViewMode.LIST).setIncludeFolders(false);
-    new google.picker.PickerBuilder()
-      .addView(view)
-      .setOAuthToken(SYNC.token)
-      .setDeveloperKey(SYNC.cfg.apiKey)
-      .setAppId(SYNC.cfg.clientId.split('-')[0])   // the project number: grants drive.file access to the picked file
-      .setLocale(S.lang === 'he' ? 'iw' : 'en')
-      .setCallback(d => {
-        if (d.action === google.picker.Action.PICKED) resolve(d.docs[0]);
-        else if (d.action === google.picker.Action.CANCEL) resolve(null);
-      })
-      .build()
-      .setVisible(true);
-  });
-}
-
-async function syncPick() {
-  try { await requestToken('pick'); } catch (e) { noticeDialog(t('sync_auth_fail'), authErrorText(e)); return; }
-  let doc;
-  try { doc = await showPicker(); } catch { noticeDialog(t('sync_error'), t('sync_picker_fail')); return; }
-  if (!doc) return;
-  await withBusy(async () => {
-    const id = doc.id;
-    const meta = await api(`/${encodeURIComponent(id)}`, { query: { fields: 'properties.title,sheets.properties(sheetId,title)' } });
-    const title = meta.properties.title;
-    const tabs = meta.sheets.map(s => s.properties);
-    let ops = tabs.find(p => p.title === OPS_TAB);
-    let rows = [];
-    if (ops) {
-      const head = await api(sheetPath(id, `${OPS_TAB}!A1:G1`), { query: { valueRenderOption: 'UNFORMATTED_VALUE' } });
-      const h = (head.values && head.values[0]) || [];
-      if (h.length && rowSig(h) !== rowSig(BaseOps.HEADERS)) { noticeDialog(t('sync_error'), t('sync_bad_header')); return; }
-      if (!h.length) await setupOpsTab(id, ops.sheetId, !tabs.some(p => p.title === 'README'));
-      rows = await readRows(id, 2);
-    }
-    if (rows.length) {
-      const st = BaseOps.replay(rows);
-      const ok = await confirmDialog(t('sync_pick_use_c', title), t('sync_pick_use_s', BaseOps.view(st).items.length, S.items.length), t('sync_use_btn'));
-      if (!ok) return;
-      exportData();
-      switchTo(id, title, rows, st);
-      return;
-    }
-    const ok = await confirmDialog(t('sync_pick_setup_c', title), t('sync_create_s', S.items.length), t('sync_setup_btn'));
+async function syncDisconnect(quiet) {
+  if (!quiet) {
+    const ok = await confirmDialog(t('sync_off_c'), t('sync_off_s'), t('sync_off'));
     if (!ok) return;
-    exportData();
-    if (!ops) {
-      const reqs = [{ addSheet: { properties: { title: OPS_TAB, gridProperties: { frozenRowCount: 1 } } } }];
-      const addReadme = !tabs.some(p => p.title === 'README');
-      if (addReadme) reqs.push({ addSheet: { properties: { title: 'README' } } });
-      const r = await api(`/${encodeURIComponent(id)}:batchUpdate`, { method: 'POST', body: { requests: reqs } });
-      ops = r.replies[0].addSheet.properties;
-      await setupOpsTab(id, ops.sheetId, addReadme);
-    }
-    await seedAndSwitch(id, title);
-  });
-}
-
-async function syncDisconnect() {
-  const ok = await confirmDialog(t('sync_off_c'), t('sync_off_s'), t('sync_off'));
-  if (!ok) return;
+  }
   const copy = SYNC.state && await confirmDialog(t('sync_off_copy_c'), t('sync_off_copy_s'), t('sync_copy_yes'), t('sync_copy_no'));
   if (copy) {
     const v = BaseOps.view(SYNC.state);
@@ -724,8 +688,8 @@ async function syncDisconnect() {
     } catch { toast(t('save_fail')); return; }
   }
   SYNC.pending.forEach(p => clearTimeout(p.timer));
-  Object.assign(SYNC, { on: false, rows: [], state: null, pending: [], uncertain: [], syncedAt: 0, tamper: false, status: 'idle', error: '' });
-  SYNC.cfg.sheetId = ''; SYNC.cfg.sheetName = '';
+  Object.assign(SYNC, { on: false, file: null, lines: [], rows: [], state: null, pending: [], uncertain: [], syncedAt: 0, tamper: false, status: 'idle', error: '' });
+  SYNC.cfg.connected = false;
   syncSaveCfg();
   try { localStorage.removeItem(SK.cache); } catch {}
   load();
@@ -733,45 +697,19 @@ async function syncDisconnect() {
   renderAll();
 }
 
-function syncSaveCreds(clientId, apiKey) {
-  clientId = clientId.trim(); apiKey = apiKey.trim();
-  if (!/^\d+-[a-z0-9]+\.apps\.googleusercontent\.com$/.test(clientId)) { toast(t('sync_cfg_bad')); return false; }
-  // the API key is only needed for the "Existing sheet" picker, so it may be left empty
-  if (apiKey && !/^[A-Za-z0-9_-]{20,}$/.test(apiKey)) { toast(t('sync_key_bad')); return false; }
-  if (clientId !== SYNC.cfg.clientId) { SYNC.tokenClient = null; SYNC.token = ''; }
-  SYNC.cfg.clientId = clientId; SYNC.cfg.apiKey = apiKey;
-  syncSaveCfg();
-  loadGis().catch(() => {});
-  toast(t('sync_cfg_saved'));
-  return true;
-}
-
 // ── compact log: checkpoint + archive ────────────────────────────────────────
-// 1. Pause: append log.freeze to Ops. Every later row (app or assistant) is rejected and reported, not lost.
-// 2. Write the full state as checkpoint rows into a temporary tab.
-// 3. Replay the temporary tab: its fingerprint must equal the old log's exactly. Otherwise undo everything.
-// 4. One batchUpdate renames Ops → "Ops archive <date>" and the temporary tab → Ops, so every writer keeps using "Ops".
-// The archive stays in the same private spreadsheet, with a "don't edit" warning, and is never read again.
-const CP_SUGGEST = 1500;          // rows: Settings recommends compacting from here
-const CP_TMP = 'Ops (new)';
-const sleep = ms => new Promise(r => setTimeout(r, ms));
+// 1. Read the log and build the checkpoint: one line per item, carrying everything later lines depend on.
+// 2. Replay the checkpoint: its fingerprint must equal the old log's exactly, or nothing is written.
+// 3. Replace ops.jsonl with it, but only if the file is still the version we read (sha). If anyone
+//    appended meanwhile, GitHub refuses and we start over from 1, so no change can be lost.
+// 4. Save the old log as archive/ops-<date>.jsonl (Git history keeps every version anyway).
+const CP_SUGGEST = 1500;          // lines: Settings recommends compacting from here
 
-async function sheetMeta(id) {
-  const m = await api(`/${encodeURIComponent(id)}`, { query: { fields: 'properties.title,sheets.properties(sheetId,title),sheets.protectedRanges(protectedRangeId,range)' } });
-  return m.sheets.map(s => ({ ...s.properties, protectedRanges: s.protectedRanges || [] }));
-}
-const batch = (id, requests) => api(`/${encodeURIComponent(id)}:batchUpdate`, { method: 'POST', body: { requests } });
-
-async function syncCompact(resume) {
+async function syncCompact() {
   if (SYNC.compacting) return;
   if (!navigator.onLine) { toast(t('sync_offline_ro')); return; }
-  try { await requestToken(resume ? 'compact-resume' : 'compact'); } catch (e) { noticeDialog(t('sync_auth_fail'), authErrorText(e)); return; }
-  if (!resume) {
-    const ok = await confirmDialog(t('cp_c'), t('cp_s', SYNC.rows.length), t('cp_btn'));
-    if (!ok) return;
-  }
-  const id = SYNC.cfg.sheetId;
-  let myFreeze = '';
+  const ok = await confirmDialog(t('cp_c'), t('cp_s', SYNC.rows.length), t('cp_btn'));
+  if (!ok) return;
   SYNC.compacting = true;
   renderSyncBar();
   try {
@@ -779,124 +717,97 @@ async function syncCompact(resume) {
     flushHeld(); pumpQueue();
     for (let i = 0; (SYNC.pending.length || SYNC.sending) && i < 60; i++) await sleep(300);
     if (SYNC.pending.length) throw new Error(t('cp_pending'));
-    if (!(await syncRefresh(true))) throw Object.assign(new Error('refresh'), { net: SYNC.status === 'offline' });
-
-    // 1. pause
-    if (!SYNC.state.frozen) {
-      const fr = newOp('log.freeze', '', { reason: 'checkpoint' });
-      await appendOps(id, [fr]);
-      myFreeze = fr.opId;
-      if (!(await syncRefresh(true))) throw Object.assign(new Error('refresh'), { net: true });
-      if (SYNC.state.frozen !== fr.opId) { myFreeze = ''; throw new Error(t('cp_busy')); }
+    let done = null;
+    for (let attempt = 0; attempt < 4 && !done; attempt++) {
+      const f = await readFile(LOG_PATH);
+      if (!f) throw new Error(t('sync_no_file'));
+      adoptText(f.text, f.sha);
+      const oldState = SYNC.state, oldRows = SYNC.rows.length;
+      const d = new Date(), pad = x => String(x).padStart(2, '0');
+      const archive = `archive/ops-${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.jsonl`;
+      const cps = BaseOps.checkpointOps(oldState, { archive, rows: oldRows, freeze: oldState.frozen }, newOp);
+      const text = [LOG_HEADER, ...cps.map(opToLine)].join('\n') + '\n';
+      const st = BaseOps.replay(parseLog(text).rows);
+      if (st.cp !== 'closed' || st.issues.length || BaseOps.fingerprint(st) !== BaseOps.fingerprint(oldState)) throw new Error(t('cp_verify_fail'));
+      try {
+        const sha = await putFile(LOG_PATH, text, f.sha, `app: compact log (${oldRows} lines → ${cps.length}), old log in ${archive}`);
+        done = { text, sha, archive, oldRows, oldText: f.text, lines: cps.length };
+      } catch (e) {
+        if (!e.conflict) throw e;
+        await sleep(400 * (attempt + 1));      // someone wrote meanwhile: start over with their lines included
+      }
     }
-    const oldState = SYNC.state, oldRows = SYNC.rows.length, fp = BaseOps.fingerprint(oldState);
-    const d = new Date(), pad = x => String(x).padStart(2, '0');
-    const archive = `Ops archive ${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}.${pad(d.getMinutes())}`;
-
-    // 2. fresh tab with the checkpoint
-    let tabs = await sheetMeta(id);
-    const stale = tabs.find(x => x.title === CP_TMP);
-    if (stale) await batch(id, [{ deleteSheet: { sheetId: stale.sheetId } }]);
-    const added = await batch(id, [{ addSheet: { properties: { title: CP_TMP, gridProperties: { frozenRowCount: 1 } } } }]);
-    const tmpId = added.replies[0].addSheet.properties.sheetId;
-    await api(sheetPath(id, `${CP_TMP}!A1:G1`), { method: 'PUT', query: { valueInputOption: 'RAW' }, body: { values: [BaseOps.HEADERS] } });
-    const cps = BaseOps.checkpointOps(oldState, { archive, rows: oldRows, freeze: oldState.frozen }, newOp);
-    for (let i = 0; i < cps.length; i += 400) await appendOps(id, cps.slice(i, i + 400), CP_TMP);
-
-    // 3. verify: the new log must replay to exactly the same state
-    const rows = await readRows(id, 2, CP_TMP);
-    const st = BaseOps.replay(rows);
-    if (st.cp !== 'closed' || st.issues.length || BaseOps.fingerprint(st) !== fp) {
-      await batch(id, [{ deleteSheet: { sheetId: tmpId } }]).catch(() => {});
-      throw new Error(t('cp_verify_fail'));
-    }
-
-    // 4. swap names in one step; the new Ops gets the same "append only" warning
-    tabs = await sheetMeta(id);
-    const ops = tabs.find(x => x.title === OPS_TAB);
-    await batch(id, [
-      { updateSheetProperties: { properties: { sheetId: ops.sheetId, title: archive }, fields: 'title' } },
-      { updateSheetProperties: { properties: { sheetId: tmpId, title: OPS_TAB }, fields: 'title' } },
-      { addProtectedRange: { protectedRange: { range: { sheetId: tmpId }, warningOnly: true, description: 'Append-only change log. Do not sort, edit or delete rows.' } } },
-      ...ops.protectedRanges.map(pr => ({ updateProtectedRange: { protectedRange: { protectedRangeId: pr.protectedRangeId,
-        description: 'Archived change log (read-only backup). Never edit or write here.' }, fields: 'description' } })),
-    ]);
-    myFreeze = '';
-    SYNC.rows = rows; SYNC.state = st; SYNC.syncedAt = Date.now(); SYNC.seenIssues = 0; SYNC.tamper = false;
+    if (!done) throw new Error(t('sync_busy'));
+    adoptText(done.text, done.sha);
+    SYNC.seenIssues = 0; SYNC.tamper = false;
     syncWriteCache();
-    const rejected = oldState.issues.filter(i => i.code === 'frozen' && i.source !== 'app').length;
-    noticeDialog(t('cp_done_t'), t('cp_done_s', oldRows, rows.length, archive) + (rejected ? '\n' + t('cp_rejected', rejected) : ''));
+    let archived = true;
+    try { await putFile(done.archive, done.oldText, null, 'app: archive of the log before compacting'); } catch { archived = false; }
+    noticeDialog(t('cp_done_t'), t('cp_done_s', done.oldRows, done.lines, archived ? done.archive : t('cp_git_history')));
   } catch (e) {
-    // lift our own pause so nothing stays blocked (if the swap did happen, this lands as a no-op in the new log)
-    if (myFreeze) { try { await appendOps(id, [newOp('log.unfreeze', '', { ref: myFreeze })]); } catch {} }
-    noticeDialog(t('cp_fail_t'), (e.net ? t('sync_offline_ro') : e.auth ? authErrorText(e) : e.message) + (myFreeze ? '' : '\n' + t('cp_fail_s')));
+    noticeDialog(t('cp_fail_t'), (e.net ? t('sync_offline_ro') : e.auth ? t('sync_token_rejected') : e.message) + '\n' + t('cp_fail_s'));
   } finally {
     SYNC.compacting = false;
-    await syncRefresh(true).catch(() => {});
+    await syncRefresh().catch(() => {});
     syncRender();
   }
 }
 
-// Lift a pause left behind by an interrupted compaction (e.g. the phone lost reception mid-way)
+// Lift a pause (log.freeze) left in the log by an older app version
 async function syncUnfreeze() {
-  try { await requestToken('unfreeze'); } catch (e) { toast(authErrorText(e)); return; }
   const ok = await confirmDialog(t('cp_cancel_c'), t('cp_cancel_s'), t('cp_cancel'));
   if (!ok) return;
-  try { await appendOps(SYNC.cfg.sheetId, [newOp('log.unfreeze', '', {})]); }
+  try { await appendOps([newOp('log.unfreeze', '', {})]); }
   catch (e) { syncFail(e); }
-  await syncRefresh(true);
+  await syncRefresh();
 }
 
 // ── settings card ──
-function authModeHTML() {
-  const mode = SYNC.cfg.authMode === 'redirect' ? 'redirect' : 'popup';
-  return `<div class="set-row auth-mode"><span>${t('sync_am')}</span>${segHTML('sync-auth-mode', mode, [['popup', t('sync_am_popup')], ['redirect', t('sync_am_redirect')]])}</div>
-    ${mode === 'redirect' ? `<p class="hint">${t('sync_am_redirect_d')}<br><code dir="ltr">${esc(redirectUri())}</code></p>` : ''}`;
-}
-function syncSetAuthMode(mode) {
-  SYNC.cfg.authMode = mode === 'redirect' ? 'redirect' : 'popup';
-  syncSaveCfg();
-  renderSettings();
+function checkHTML() {
+  if (SYNC.checking) return `<p class="chk-status chk-loading">⏳ ${t('sync_checking')}</p>`;
+  const c = SYNC.cfg.check;
+  if (!c) return '';
+  const cls = c === 'ok' ? 'ready' : 'blocked';
+  const icon = c === 'ok' ? '✅' : c === 'net' ? '📴' : '⛔';
+  return `<p class="chk-status chk-${cls}">${icon} ${t('sync_chk_' + c)}</p>`;
 }
 
-function gisStatusHTML() {
-  if (SYNC.cfg.authMode === 'redirect') return '';
-  const st = gisReady() ? 'ready' : gisState;
-  const label = { ready: '✅ ' + t('sync_gis_ready'), loading: '⏳ ' + t('sync_gis_loading'), blocked: '⛔ ' + t('sync_gis_blocked'), idle: '⏳ ' + t('sync_gis_loading') }[st];
-  return `<p class="gis-status gis-${st}">${label}${st === 'blocked' ? ` <button class="link" data-action="sync-gis-retry">${t('sync_retry')}</button>` : ''}</p>`;
+function credsFormHTML() {
+  return `<form class="sync-form" data-form="sync-cfg">
+    <label class="field"><span class="field-label">${t('sync_repo')}</span>
+      <input class="input" id="syncRepo" autocomplete="off" spellcheck="false" autocapitalize="off" dir="ltr" value="${esc(SYNC.cfg.repo)}" placeholder="ArcDemonX/base_list_data"></label>
+    <label class="field"><span class="field-label">${t('sync_token')}</span>
+      <input class="input" id="syncToken" type="password" autocomplete="off" spellcheck="false" autocapitalize="off" dir="ltr" value=""
+        placeholder="${SYNC.cfg.token ? esc(t('sync_token_saved')) : 'github_pat_…'}"></label>
+    <button class="btn btn-soft" type="submit"${SYNC.checking ? ' disabled' : ''}>${t('sync_save_check')}</button>
+  </form>
+  ${checkHTML()}`;
 }
+
 function syncSettingsHTML() {
+  const guide = `<p class="hint"><a href="https://github.com/ArcDemonX/base_list/blob/master/GITHUB_SETUP.md" target="_blank" rel="noopener">${t('sync_guide')}</a></p>`;
   if (!SYNC.on) {
-    const has = SYNC.cfg.clientId && SYNC.cfg.apiKey;
     return `<div class="card">
       <h3 class="card-title">☁️ ${t('sync_title')}</h3>
       <p class="hint">${t('sync_desc')}</p>
-      ${SYNC.cfg.clientId ? gisStatusHTML() + authModeHTML() : ''}
-      <form class="sync-form" data-form="sync-cfg">
-        <label class="field"><span class="field-label">OAuth Client ID</span>
-          <input class="input" id="syncClientId" autocomplete="off" spellcheck="false" dir="ltr" value="${esc(SYNC.cfg.clientId)}" placeholder="1234…apps.googleusercontent.com"></label>
-        <label class="field"><span class="field-label">API key</span>
-          <input class="input" id="syncApiKey" autocomplete="off" spellcheck="false" dir="ltr" value="${esc(SYNC.cfg.apiKey)}" placeholder="AIza…"></label>
-        <button class="btn btn-soft" type="submit">${t('save')}</button>
-      </form>
-      ${has ? `<div class="btn-grid sync-actions">
-        <button class="btn btn-primary" data-action="sync-create">➕ ${t('sync_create')}</button>
-        <button class="btn btn-soft" data-action="sync-pick">📄 ${t('sync_pick')}</button>
-      </div>` : ''}
-      <p class="hint"><a href="https://github.com/ArcDemonX/base_list/blob/master/SHEETS_SETUP.md" target="_blank" rel="noopener">${t('sync_guide')}</a></p>
+      ${credsFormHTML()}
+      ${SYNC.cfg.check === 'ok' ? `<button class="btn btn-primary sync-actions" data-action="sync-link">🔗 ${t('sync_link')}</button>` : ''}
+      ${SYNC.cfg.token ? `<p class="hint"><button class="link" data-action="sync-forget">${t('sync_forget')}</button></p>` : ''}
+      ${guide}
     </div>`;
   }
   const issues = SYNC.state ? SYNC.state.issues.slice(-12).reverse() : [];
-  const url = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(SYNC.cfg.sheetId)}/edit`;
+  const url = `https://github.com/${SYNC.cfg.repo.split('/').map(encodeURIComponent).join('/')}/blob/${encodeURIComponent(SYNC.cfg.branch || 'main')}/${LOG_PATH}`;
   return `<div class="card">
     <h3 class="card-title">☁️ ${t('sync_title')}</h3>
-    <div class="sync-sheet"><a href="${url}" target="_blank" rel="noopener">📄 ${esc(SYNC.cfg.sheetName || t('sync_open_sheet'))}</a></div>
+    <div class="sync-sheet"><a href="${url}" target="_blank" rel="noopener">📄 ${esc(SYNC.cfg.repo)} / ${LOG_PATH}</a></div>
     <p class="hint">${SYNC.syncedAt ? t('sync_last', fmtTime(SYNC.syncedAt)) : t('sync_never')}</p>
-    ${gisStatusHTML()}${authModeHTML()}
     <div class="btn-grid">
       <button class="btn btn-soft" data-action="sync-connect">🔄 ${t('sync_now')}</button>
       <button class="btn btn-danger-ghost" data-action="sync-off">⏏ ${t('sync_off')}</button>
     </div>
+    ${SYNC.status === 'auth' ? credsFormHTML() : ''}
+    <p class="hint"><button class="link" data-action="sync-forget">${t('sync_forget')}</button></p>
     <h4 class="sync-sub">${t('cp_title')}</h4>
     <p class="hint${SYNC.rows.length >= CP_SUGGEST ? ' cp-suggest' : ''}">${t('cp_rows', SYNC.rows.length)}${SYNC.rows.length >= CP_SUGGEST ? ' · ' + t('cp_suggest') : ''}</p>
     <button class="btn btn-soft" data-action="sync-compact"${SYNC.rows.length < 2 ? ' disabled' : ''}>🧹 ${t('cp_btn')}</button>
@@ -905,64 +816,70 @@ function syncSettingsHTML() {
       <span class="si-meta">${esc(fmtTime(Date.parse(i.ts)) || '')} · ${esc(i.source || '?')} · ${t('sync_row', i.row)}</span>
       <span class="si-msg">${esc(i.warn ? describeWarn(i) : describeResult(i))}</span></li>`).join('')}</ul>`
       : `<p class="muted">${t('sync_no_issues')}</p>`}
+    ${guide}
   </div>`;
 }
 
 const SYNC_STRINGS = {
   he: {
-    sync_title: 'סנכרון עם Google Sheets',
-    sync_desc: 'הרשימה עוברת לגיליון Google פרטי שלך, ואפשר לעדכן אותה גם דרך Instinct. מדריך ההגדרה מסביר איך להשיג את שני הערכים.',
-    sync_guide: 'מדריך הגדרה (Google Cloud)',
-    sync_create: 'גיליון חדש מהרשימה שלי', sync_pick: 'גיליון קיים',
-    sync_cfg_bad: 'ה-Client ID לא נראה תקין (צריך להיגמר ב-apps.googleusercontent.com)', sync_key_bad: 'מפתח ה-API לא נראה תקין',
-    sync_cfg_saved: 'נשמר',
-    sync_create_c: 'ליצור גיליון Google פרטי?',
-    sync_create_s: n => `${n} הפריטים שלך יועתקו אליו. קודם יורד קובץ גיבוי. הרשימה במכשיר הזה נשארת כמו שהיא.`,
-    sync_create_btn: 'צור', sync_setup_btn: 'הגדר', sync_use_btn: 'השתמש',
-    sync_sheet_title: 'ציוד בבסיס · Base Gear',
-    sync_pick_setup_c: n => `להגדיר את "${n}"?`,
-    sync_pick_use_c: n => `להשתמש ברשימה שב-"${n}"?`,
-    sync_pick_use_s: (a, b) => `יש בו ${a} פריטים. ${b} הפריטים במכשיר נשארים כאן כגיבוי ולא ימוזגו. קודם יורד קובץ גיבוי.`,
-    sync_bad_header: 'בגיליון הזה יש לשונית "Ops" בפורמט אחר. בחר גיליון אחר.',
-    sync_verify_fail: 'לא הצלחתי לוודא שההעתקה לגיליון הצליחה. לא עברתי לסנכרון — בדוק את הגיליון.',
-    sync_on: 'מסונכרן עם Google Sheets ☁️',
+    sync_title: 'סנכרון דרך GitHub',
+    sync_desc: 'הרשימה עוברת לקובץ במאגר GitHub פרטי שלך, ואפשר לעדכן אותה גם דרך Instinct. בלי Google בכלל. המדריך מסביר איך ליצור את המאגר והמפתח.',
+    sync_guide: 'מדריך הגדרה (GitHub)',
+    sync_repo: 'מאגר פרטי (owner/name)', sync_token: 'מפתח גישה (fine-grained token)',
+    sync_token_saved: 'שמור במכשיר — השאר ריק כדי לא לשנות',
+    sync_save_check: 'שמור ובדוק',
+    sync_repo_bad: 'שם המאגר צריך להיות בצורה owner/name',
+    sync_repo_site: 'זה המאגר הציבורי של האתר עצמו. צור מאגר פרטי נפרד לרשימה (ראה מדריך).',
+    sync_token_bad: 'צריך מפתח fine-grained שמתחיל ב-github_pat_ (מוגבל למאגר אחד, Contents: Read and write). מפתחות classic (ghp_) לא מתקבלים כי הם פותחים את כל המאגרים שלך.',
+    sync_token_missing: 'הדבק מפתח גישה',
+    sync_checking: 'בודק את המאגר…',
+    sync_chk_ok: 'המאגר פרטי והמפתח עובד',
+    sync_chk_public: 'המאגר הזה ציבורי — כל אחד יכול לקרוא אותו. הפוך אותו לפרטי (Settings ← Danger Zone ← Change visibility) ובדוק שוב.',
+    sync_chk_auth: 'GitHub דחה את המפתח (פג תוקף, בוטל או הודבק חלקית). צור מפתח חדש והדבק אותו.',
+    sync_chk_missing: 'המאגר לא נמצא, או שהמפתח לא קיבל גישה אליו (Repository access ← Only select repositories).',
+    sync_chk_net: 'אין חיבור. נסה שוב כשתהיה קליטה.',
+    sync_chk_error: 'הבדיקה נכשלה. נסה שוב.',
+    sync_link: 'חבר את הרשימה למאגר',
+    sync_forget: 'מחק את המפתח מהמכשיר',
+    sync_forget_c: 'למחוק את המפתח מהמכשיר?', sync_forget_s: 'הסנכרון ייעצר במכשיר הזה. המאגר והרשימה שבו לא משתנים. כדי לבטל את המפתח לגמרי, מחק אותו גם ב-GitHub.',
+    sync_start_c: r => `להתחיל את הרשימה ב-${r}?`,
+    sync_start_s: n => `${n} הפריטים שלך יועתקו לקובץ ops.jsonl במאגר. קודם יורד קובץ גיבוי. הרשימה במכשיר הזה נשארת כמו שהיא.`,
+    sync_start_btn: 'התחל', sync_use_btn: 'השתמש',
+    sync_use_c: r => `להשתמש ברשימה שכבר ב-${r}?`,
+    sync_use_s: (a, b) => `יש בה ${a} פריטים. ${b} הפריטים במכשיר נשארים כאן כגיבוי ולא ימוזגו. קודם יורד קובץ גיבוי.`,
+    sync_bad_header: 'הקובץ ops.jsonl במאגר הזה לא בפורמט של האפליקציה. השתמש במאגר אחר או מחק את הקובץ.',
+    sync_not_file: p => `${p} במאגר הוא לא קובץ`,
+    sync_no_file: 'הקובץ ops.jsonl לא נמצא במאגר. אם הוא נמחק, נתק וחבר מחדש.',
+    sync_verify_fail: 'לא הצלחתי לוודא שההעתקה למאגר הצליחה. לא עברתי לסנכרון — בדוק את הקובץ.',
+    sync_busy: 'הקובץ משתנה כל הזמן (כותבים אחרים). נסה שוב בעוד רגע.',
+    sync_rate: 'GitHub הגביל זמנית את מספר הבקשות. נסה שוב בעוד כמה דקות.',
+    sync_token_rejected: 'GitHub דחה את המפתח. הדבק מפתח חדש בהגדרות.',
+    sync_on: 'מסונכרן עם GitHub ☁️',
     sync_st_ok: d => `מסונכרן${d ? ` · ${d}` : ''}`, sync_st_saving: 'שומר…', sync_st_loading: 'מסנכרן…',
-    sync_st_auth: 'לחץ כדי לסנכרן', sync_st_offline: 'אין קליטה — לקריאה בלבד', sync_from_time: d => `רשימה מ-${d}`,
-    sync_connect_btn: 'סנכרן', sync_retry: 'נסה שוב', sync_error: 'שגיאת סנכרון',
+    sync_st_auth: 'צריך מפתח GitHub תקף — עדכן בהגדרות', sync_settings_btn: 'הגדרות',
+    sync_st_offline: 'אין קליטה — לקריאה בלבד', sync_from_time: d => `רשימה מ-${d}`,
+    sync_retry: 'נסה שוב', sync_error: 'שגיאת סנכרון',
     sync_offline_ro: 'אין קליטה — הרשימה לקריאה בלבד עד שתחזור קליטה',
-    sync_gis_ready: 'ההתחברות ל-Google מוכנה',
-    sync_gis_loading: 'ההתחברות ל-Google נטענת…',
-    sync_gis_blocked: 'הדפדפן חוסם את ההתחברות של Google (חוסם פרסומות/מעקב). אפשר את accounts.google.com לאתר הזה — ראה מדריך.',
-    sync_gis_slow: 'ההתחברות ל-Google נטענת לאט. בדוק קליטה ולחץ שוב.',
-    sync_popup_blocked: 'הדפדפן חסם את חלון ההתחברות של Google. אפשר חלונות קופצים לאתר הזה ולחץ שוב.',
-    sync_auth_cancel: 'ההתחברות בוטלה',
-    sync_popup_stuck: 'חלון Google נשאר ריק? הדפדפן לא מעביר את ההתחברות חזרה לאפליקציה. בהגדרות ← סנכרון ← שיטת התחברות, בחר "הפניה (IronFox)" ונסה שוב.',
-    sync_redirect_state: 'התשובה מ-Google לא תאמה לבקשה מהמכשיר הזה, אז לא נעשה בה שימוש. לחץ סנכרן שוב.',
-    sync_redirect_unsent: n => `${n} שינויים עדיין לא נשמרו בגיליון ויאבדו במעבר ל-Google. להמשיך?`,
-    sync_tap_sync: 'קודם לחץ "סנכרן" בפס העליון כדי להתחבר ל-Google',
-    sync_am: 'שיטת התחברות', sync_am_popup: 'חלון קופץ', sync_am_redirect: 'הפניה (IronFox)',
-    sync_am_redirect_d: 'הלשונית עוברת ל-Google וחוזרת. האסימון מופיע לרגע בכתובת אחרי # (לא נשלח לשום שרת ונמחק מיד). צריך להוסיף ב-Google Cloud תחת Authorized redirect URIs בדיוק את הכתובת:',
-    sync_access_denied: 'Google סירב: ודא שה-Gmail שלך ברשימת Test users.',
-    sync_auth_fail: 'ההתחברות ל-Google בוטלה או נכשלה',
-    sync_not_saved_auth: 'לא נשמר — צריך להתחבר ל-Google',
+    sync_not_saved_auth: 'לא נשמר — GitHub דחה את המפתח',
     sync_not_saved_net: 'לא נשמר — אין חיבור',
     sync_not_saved_err: e => `לא נשמר: ${e}`,
-    sync_unverified: 'שינוי נשלח אבל לא נמצא בגיליון — בדוק אותו שוב',
-    sync_late_saved: 'שינוי מקודם כן הגיע לגיליון',
-    sync_no_access: 'אין גישה לגיליון. אולי הוא נמחק, או שצריך לבחור אותו שוב.',
-    sync_local_only: 'לא זמין בזמן סנכרון עם Google Sheets',
-    sync_picker_fail: 'בוחר הקבצים של Google לא נפתח — אולי בגלל הגדרות הפרטיות של הדפדפן. השתמש ב"גיליון חדש מהרשימה שלי".',
+    sync_unverified: 'שינוי נשלח אבל לא נמצא בקובץ — בדוק אותו שוב',
+    sync_late_saved: 'שינוי מקודם כן הגיע למאגר',
+    sync_no_access: 'אין גישה למאגר. אולי הוא נמחק, הפך לציבורי או שהמפתח לא מאפשר כתיבה.',
+    sync_local_only: 'לא זמין בזמן סנכרון',
     sync_working: 'עובד על זה…',
-    sync_now: 'סנכרן עכשיו', sync_off: 'נתק', sync_open_sheet: 'פתח גיליון',
-    sync_off_c: 'לנתק מ-Google Sheets?', sync_off_s: 'הגיליון עצמו לא משתנה ולא נמחק.',
+    sync_now: 'סנכרן עכשיו', sync_off: 'נתק',
+    sync_off_c: 'לנתק את הסנכרון?', sync_off_s: 'המאגר והקובץ לא משתנים ולא נמחקים.',
     sync_off_copy_c: 'להעתיק את הרשימה המסונכרנת למכשיר?',
-    sync_off_copy_s: 'כן: המכשיר יקבל את הרשימה כמו שהיא בגיליון (הרשימה המקומית הישנה נשמרת כגיבוי). לא: חוזרים לרשימה שהייתה במכשיר לפני הסנכרון.',
+    sync_off_copy_s: 'כן: המכשיר יקבל את הרשימה כמו שהיא במאגר (הרשימה המקומית הישנה נשמרת כגיבוי). לא: חוזרים לרשימה שהייתה במכשיר לפני הסנכרון.',
     sync_copy_yes: 'העתק', sync_copy_no: 'לא',
     sync_last: d => `סנכרון אחרון: ${d}`, sync_never: 'עוד לא סונכרן במכשיר הזה',
     sync_issues: 'שינויים שנדחו או הותאמו', sync_no_issues: 'אין', sync_row: n => `שורה ${n}`,
-    sync_tamper: 'מישהו ערך או מיין את לשונית Ops ידנית. מותר רק להוסיף שורות בסוף.',
-    sync_other_issue: n => n === 1 ? 'שינוי אחד בגיליון נדחה — פרטים בהגדרות' : `${n} שינויים בגיליון נדחו — פרטים בהגדרות`,
-    sync_about: 'הרשימה שמורה בגיליון Google הפרטי שלך. בלי קליטה רואים את הרשימה האחרונה שסונכרנה, לקריאה בלבד.',
+    sync_tamper: 'מישהו ערך או מחק שורות קיימות ב-ops.jsonl. מותר רק להוסיף שורות בסוף.',
+    sync_other_issue: n => n === 1 ? 'שינוי אחד במאגר נדחה — פרטים בהגדרות' : `${n} שינויים במאגר נדחו — פרטים בהגדרות`,
+    sync_about: 'הרשימה שמורה במאגר GitHub הפרטי שלך. בלי קליטה רואים את הרשימה האחרונה שסונכרנה, לקריאה בלבד.',
+    sync_migrated_t: 'Google הוסר',
+    sync_migrated: n => `הסנכרון עם Google Sheets הוסר מהאפליקציה. הרשימה האחרונה שסונכרנה (${n} פריטים) הועתקה למכשיר הזה. הרשימה המקומית הקודמת נשמרה כגיבוי.`,
     f_use_rate: 'קצב שימוש',
     cf_title: 'שינוי לא נשמר',
     cf_stale_qty: (n, now, exp) => `${n}: לא נשמר — הכמות השתנתה בינתיים ל-${now} (ראית ${exp}).`,
@@ -979,75 +896,79 @@ const SYNC_STRINGS = {
     cp_title: 'דחיסת היומן', cp_btn: 'דחוס יומן',
     cp_rows: n => `${n} שורות ביומן`, cp_suggest: 'מומלץ לדחוס',
     cp_c: 'לדחוס את היומן?',
-    cp_s: n => `${n} השורות יוחלפו בשורת נקודת-שמירה אחת לכל פריט. היומן הישן נשמר בגיליון כלשונית "Ops archive" לקריאה בלבד. בזמן הפעולה (כמה שניות) אי אפשר לשנות דברים, גם לא דרך Instinct. ביטול פעולה לא יגיע אחורה מעבר לנקודה הזו.`,
-    cp_running: 'דוחס את היומן — שינויים מושהים…',
-    cp_paused: 'דחיסת יומן בתהליך — שינויים מושהים לרגע',
-    cp_interrupted: 'דחיסת היומן נקטעה — שינויים מושהים',
-    cp_resume: 'המשך', cp_cancel: 'בטל השהיה',
-    cp_cancel_c: 'לבטל את ההשהיה?', cp_cancel_s: 'היומן הנוכחי ימשיך כרגיל, בלי דחיסה.',
+    cp_s: n => `${n} השורות יוחלפו בשורת נקודת-שמירה אחת לכל פריט. היומן הישן נשמר בתיקייה archive במאגר (והיסטוריית Git שומרת כל גרסה). אם מישהו כותב באמצע, הדחיסה מתחילה מחדש ושום שינוי לא הולך לאיבוד. ביטול פעולה לא יגיע אחורה מעבר לנקודה הזו.`,
+    cp_running: 'דוחס את היומן…',
+    cp_paused: 'דחיסת יומן בתהליך — רגע',
+    cp_frozen: 'היומן מושהה (מגרסה ישנה של האפליקציה) — שינויים לא נשמרים',
+    cp_cancel: 'בטל השהיה',
+    cp_cancel_c: 'לבטל את ההשהיה?', cp_cancel_s: 'היומן ימשיך כרגיל.',
     cp_pending: 'יש שינויים שעוד לא נשמרו. נסה שוב בעוד רגע.',
-    cp_busy: 'מכשיר אחר כבר דוחס את היומן.',
     cp_verify_fail: 'היומן החדש לא יצא זהה לישן, אז לא הוחלף. לא השתנה כלום.',
     cp_done_t: 'היומן נדחס ✓',
-    cp_done_s: (a, b, name) => `${a} שורות → ${b}. הרשימה ורשימת האריזה זהות. הישן שמור בלשונית "${name}".`,
-    cp_rejected: n => `${n} שינויים מ-Instinct הגיעו בזמן הדחיסה ונדחו — צריך לשלוח אותם שוב.`,
+    cp_done_s: (a, b, name) => `${a} שורות → ${b}. הרשימה ורשימת האריזה זהות. הישן שמור ב-${name}.`,
+    cp_git_history: 'היסטוריית Git של המאגר',
     cp_fail_t: 'הדחיסה לא הושלמה',
-    cp_fail_s: 'אם היומן נשאר מושהה, לחץ "המשך" או "בטל השהיה" בפס העליון.',
+    cp_fail_s: 'היומן לא הוחלף; הרשימה כמו שהייתה.',
   },
   en: {
-    sync_title: 'Google Sheets sync',
-    sync_desc: 'Your list moves into a private Google Sheet of yours, so you can also update it through Instinct. The setup guide shows how to get these two values.',
-    sync_guide: 'Setup guide (Google Cloud)',
-    sync_create: 'New sheet from my list', sync_pick: 'Existing sheet',
-    sync_cfg_bad: "That Client ID doesn't look right (it ends in apps.googleusercontent.com)", sync_key_bad: "That API key doesn't look right",
-    sync_cfg_saved: 'Saved',
-    sync_create_c: 'Create a private Google Sheet?',
-    sync_create_s: n => `Your ${n} items are copied into it. A backup file downloads first. The list on this device stays as it is.`,
-    sync_create_btn: 'Create', sync_setup_btn: 'Set up', sync_use_btn: 'Use it',
-    sync_sheet_title: 'Base Gear · ציוד בבסיס',
-    sync_pick_setup_c: n => `Set up "${n}"?`,
-    sync_pick_use_c: n => `Use the list in "${n}"?`,
-    sync_pick_use_s: (a, b) => `It has ${a} items. Your ${b} items on this device stay here as a backup and are not merged. A backup file downloads first.`,
-    sync_bad_header: 'This sheet has an "Ops" tab in a different format. Pick another sheet.',
-    sync_verify_fail: "Couldn't verify the copy into the sheet. Nothing was switched; check the sheet.",
-    sync_on: 'Synced with Google Sheets ☁️',
+    sync_title: 'GitHub sync',
+    sync_desc: 'Your list moves into a file in a private GitHub repository of yours, so you can also update it through Instinct. No Google at all. The guide shows how to make the repository and the token.',
+    sync_guide: 'Setup guide (GitHub)',
+    sync_repo: 'Private repository (owner/name)', sync_token: 'Access token (fine-grained)',
+    sync_token_saved: 'Saved on this device — leave empty to keep it',
+    sync_save_check: 'Save and check',
+    sync_repo_bad: 'The repository must look like owner/name',
+    sync_repo_site: "That's this site's own public repository. Make a separate private repository for the list (see the guide).",
+    sync_token_bad: "This needs a fine-grained token starting with github_pat_ (limited to one repository, Contents: Read and write). Classic tokens (ghp_) aren't accepted because they open all your repositories.",
+    sync_token_missing: 'Paste an access token',
+    sync_checking: 'Checking the repository…',
+    sync_chk_ok: 'The repository is private and the token works',
+    sync_chk_public: 'This repository is public — anyone can read it. Make it private (Settings → Danger Zone → Change visibility) and check again.',
+    sync_chk_auth: 'GitHub rejected the token (expired, revoked or pasted partly). Make a new one and paste it.',
+    sync_chk_missing: "Repository not found, or the token wasn't given access to it (Repository access → Only select repositories).",
+    sync_chk_net: 'No connection. Try again when you have reception.',
+    sync_chk_error: 'The check failed. Try again.',
+    sync_link: 'Connect the list to this repository',
+    sync_forget: 'Delete the token from this device',
+    sync_forget_c: 'Delete the token from this device?', sync_forget_s: "Syncing stops on this device. The repository and the list in it aren't changed. To disable the token completely, delete it on GitHub too.",
+    sync_start_c: r => `Start the list in ${r}?`,
+    sync_start_s: n => `Your ${n} items are copied into ops.jsonl in the repository. A backup file downloads first. The list on this device stays as it is.`,
+    sync_start_btn: 'Start', sync_use_btn: 'Use it',
+    sync_use_c: r => `Use the list already in ${r}?`,
+    sync_use_s: (a, b) => `It has ${a} items. Your ${b} items on this device stay here as a backup and are not merged. A backup file downloads first.`,
+    sync_bad_header: "ops.jsonl in this repository isn't in the app's format. Use another repository or delete that file.",
+    sync_not_file: p => `${p} in the repository isn't a file`,
+    sync_no_file: 'ops.jsonl was not found in the repository. If it was deleted, disconnect and connect again.',
+    sync_verify_fail: "Couldn't verify the copy into the repository. Nothing was switched; check the file.",
+    sync_busy: 'The file keeps changing (other writers). Try again in a moment.',
+    sync_rate: 'GitHub is temporarily limiting requests. Try again in a few minutes.',
+    sync_token_rejected: 'GitHub rejected the token. Paste a new one in Settings.',
+    sync_on: 'Synced with GitHub ☁️',
     sync_st_ok: d => `Synced${d ? ` · ${d}` : ''}`, sync_st_saving: 'Saving…', sync_st_loading: 'Syncing…',
-    sync_st_auth: 'Tap to sync', sync_st_offline: 'Offline — read-only', sync_from_time: d => `list from ${d}`,
-    sync_connect_btn: 'Sync', sync_retry: 'Retry', sync_error: 'Sync error',
+    sync_st_auth: 'A valid GitHub token is needed — update it in Settings', sync_settings_btn: 'Settings',
+    sync_st_offline: 'Offline — read-only', sync_from_time: d => `list from ${d}`,
+    sync_retry: 'Retry', sync_error: 'Sync error',
     sync_offline_ro: 'Offline — the list is read-only until you have reception',
-    sync_gis_ready: 'Google sign-in is ready',
-    sync_gis_loading: 'Google sign-in is loading…',
-    sync_gis_blocked: 'Your browser is blocking Google sign-in (ad/tracker blocker). Allow accounts.google.com on this site — see the guide.',
-    sync_gis_slow: 'Google sign-in is slow to load. Check reception and tap again.',
-    sync_popup_blocked: "The browser blocked Google's sign-in window. Allow pop-ups for this site and tap again.",
-    sync_auth_cancel: 'Sign-in was cancelled',
-    sync_popup_stuck: "Did Google's window stay blank? Your browser isn't passing the sign-in back to the app. Go to Settings → Google Sheets sync → Sign-in method, choose \"Redirect (IronFox)\" and try again.",
-    sync_redirect_state: "Google's reply didn't match a sign-in started on this device, so it wasn't used. Tap Sync again.",
-    sync_redirect_unsent: n => `${n} change(s) haven't reached the sheet yet and will be lost when this page goes to Google. Continue?`,
-    sync_tap_sync: 'First tap "Sync" in the top bar to sign in to Google',
-    sync_am: 'Sign-in method', sync_am_popup: 'Pop-up', sync_am_redirect: 'Redirect (IronFox)',
-    sync_am_redirect_d: 'This tab goes to Google and comes back. The token briefly appears in the address after # (never sent to any server, removed immediately). In Google Cloud, add exactly this under Authorized redirect URIs:',
-    sync_access_denied: 'Google refused: make sure your Gmail is on the Test users list.',
-    sync_auth_fail: 'Google sign-in was cancelled or failed',
-    sync_not_saved_auth: 'Not saved — sign in to Google first',
+    sync_not_saved_auth: 'Not saved — GitHub rejected the token',
     sync_not_saved_net: 'Not saved — no connection',
     sync_not_saved_err: e => `Not saved: ${e}`,
-    sync_unverified: "A change was sent but isn't in the sheet — check it again",
-    sync_late_saved: 'A change from earlier did reach the sheet',
-    sync_no_access: 'No access to the sheet. It may have been deleted, or you need to pick it again.',
-    sync_local_only: 'Not available while syncing with Google Sheets',
-    sync_picker_fail: "Google's file picker didn't open — possibly the browser's privacy settings. Use \"New sheet from my list\" instead.",
+    sync_unverified: "A change was sent but isn't in the file — check it again",
+    sync_late_saved: 'A change from earlier did reach the repository',
+    sync_no_access: "No access to the repository. It may have been deleted or made public, or the token can't write.",
+    sync_local_only: 'Not available while syncing',
     sync_working: 'Working on it…',
-    sync_now: 'Sync now', sync_off: 'Disconnect', sync_open_sheet: 'Open sheet',
-    sync_off_c: 'Disconnect from Google Sheets?', sync_off_s: 'The sheet itself is not changed or deleted.',
+    sync_now: 'Sync now', sync_off: 'Disconnect',
+    sync_off_c: 'Disconnect syncing?', sync_off_s: "The repository and the file aren't changed or deleted.",
     sync_off_copy_c: 'Copy the synced list to this device?',
-    sync_off_copy_s: "Yes: this device gets the list as it is in the sheet (the old local list is kept as a backup). No: go back to the list this device had before syncing.",
+    sync_off_copy_s: 'Yes: this device gets the list as it is in the repository (the old local list is kept as a backup). No: go back to the list this device had before syncing.',
     sync_copy_yes: 'Copy', sync_copy_no: 'No',
     sync_last: d => `Last synced: ${d}`, sync_never: 'Not synced on this device yet',
-    sync_issues: 'Rejected or adjusted changes', sync_no_issues: 'None', sync_row: n => `row ${n}`,
-    sync_tamper: 'The Ops tab was edited or sorted by hand. Only append rows at the end.',
-    sync_other_issue: n => n === 1 ? '1 change in the sheet was rejected — see Settings' : `${n} changes in the sheet were rejected — see Settings`,
-    sync_about: 'Your list lives in your private Google Sheet. Without reception you see the last synced list, read-only.',
+    sync_issues: 'Rejected or adjusted changes', sync_no_issues: 'None', sync_row: n => `line ${n}`,
+    sync_tamper: 'Someone edited or deleted existing lines in ops.jsonl. Only add lines at the end.',
+    sync_other_issue: n => n === 1 ? '1 change in the repository was rejected — see Settings' : `${n} changes in the repository were rejected — see Settings`,
+    sync_about: 'Your list lives in your private GitHub repository. Without reception you see the last synced list, read-only.',
+    sync_migrated_t: 'Google removed',
+    sync_migrated: n => `Google Sheets sync was removed from the app. Your last synced list (${n} items) was copied to this device. The previous local list was kept as a backup.`,
     f_use_rate: 'usage rate',
     cf_title: 'A change was not saved',
     cf_stale_qty: (n, now, exp) => `${n}: not saved — the count changed to ${now} meanwhile (you saw ${exp}).`,
@@ -1062,21 +983,20 @@ const SYNC_STRINGS = {
     wn_clamped: n => `${n}: the count can't go below 0`,
     ok: 'OK',
     cp_title: 'Compact log', cp_btn: 'Compact log',
-    cp_rows: n => `${n} rows in the log`, cp_suggest: 'compacting recommended',
+    cp_rows: n => `${n} lines in the log`, cp_suggest: 'compacting recommended',
     cp_c: 'Compact the log?',
-    cp_s: n => `The ${n} rows are replaced by one checkpoint row per item. The old log stays in the sheet as a read-only "Ops archive" tab. For a few seconds nothing can be changed, including through Instinct. Undo won't reach back past this point.`,
-    cp_running: 'Compacting the log — changes paused…',
-    cp_paused: 'Compacting the log — changes are paused for a moment',
-    cp_interrupted: 'Compacting was interrupted — changes paused',
-    cp_resume: 'Resume', cp_cancel: 'Unpause',
-    cp_cancel_c: 'Unpause without compacting?', cp_cancel_s: 'The current log just carries on as before.',
+    cp_s: n => `The ${n} lines are replaced by one checkpoint line per item. The old log is saved in the repository's archive folder (and Git history keeps every version). If someone writes meanwhile, compacting starts over, so no change is lost. Undo won't reach back past this point.`,
+    cp_running: 'Compacting the log…',
+    cp_paused: 'Compacting the log — one moment',
+    cp_frozen: "The log is paused (by an older app version) — changes aren't saved",
+    cp_cancel: 'Unpause',
+    cp_cancel_c: 'Unpause the log?', cp_cancel_s: 'The log carries on as before.',
     cp_pending: 'Some changes are still saving. Try again in a moment.',
-    cp_busy: 'Another device is already compacting the log.',
     cp_verify_fail: "The new log didn't come out identical to the old one, so it wasn't switched. Nothing changed.",
     cp_done_t: 'Log compacted ✓',
-    cp_done_s: (a, b, name) => `${a} rows → ${b}. Inventory and packing list are identical. The old log is kept in the "${name}" tab.`,
-    cp_rejected: n => `${n} changes from Instinct arrived during compacting and were rejected — they need to be sent again.`,
+    cp_done_s: (a, b, name) => `${a} lines → ${b}. Inventory and packing list are identical. The old log is kept in ${name}.`,
+    cp_git_history: "the repository's Git history",
     cp_fail_t: "Compacting didn't finish",
-    cp_fail_s: 'If changes stay paused, tap "Resume" or "Unpause" in the top bar.',
+    cp_fail_s: 'The log was not replaced; the list is as it was.',
   },
 };

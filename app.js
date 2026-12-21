@@ -70,7 +70,7 @@ function healCats() {
 
 function save() {
   try {
-    // in synced mode the list lives in the Google Sheet; only display settings stay on the device
+    // in synced mode the list lives in the private GitHub repo; only display settings stay on the device
     if (!SYNC.on) {
       localStorage.setItem(K.items, JSON.stringify(S.items));
       localStorage.setItem(K.cats, JSON.stringify(S.cats));
@@ -405,7 +405,7 @@ function startQtyEdit(btn, id) {
   const inp = document.createElement('input');
   inp.type = 'number'; inp.inputMode = 'numeric'; inp.min = '0'; inp.className = 'step-input'; inp.value = it.qty;
   btn.replaceWith(inp); inp.focus(); inp.select();
-  const seen = it.qty;   // the count the user was looking at: the sheet rejects the edit if it changed meanwhile
+  const seen = it.qty;   // the count the user was looking at: the log rejects the edit if it changed meanwhile
   let done = false;
   const commit = ok => {
     if (done) return; done = true;
@@ -624,7 +624,6 @@ function renderSettings() {
   </div>
 
   ${syncSettingsHTML()}
-  ${syncTestHTML()}
 
   <div class="card">
     <h3 class="card-title">${t('set_data')}</h3>
@@ -1167,21 +1166,17 @@ const ACTIONS = {
   'starter': () => addStarter(),
   'reset-qty': () => resetQty(),
   'wipe': () => wipeAll(),
-  'sync-connect': () => syncConnect(),
-  'sync-create': () => syncCreate(),
-  'sync-pick': () => syncPick(),
+  'sync-connect': () => (navigator.onLine ? syncRefresh() : toast(t('sync_offline_ro'))),
+  'sync-settings': () => setView('settings'),
+  'sync-link': () => syncLink(),
+  'sync-forget': () => syncForgetToken(),
   'sync-off': () => syncDisconnect(),
-  'sync-gis-retry': () => loadGis().catch(() => {}),
-  'sync-compact': () => syncCompact(false),
-  'sync-test-create': () => syncTestCreate(),
-  'sync-auth-mode': el => syncSetAuthMode(el.dataset.v),
-  'sync-test-bump': () => syncTestBump(),
-  'sync-compact-resume': () => syncCompact(true),
+  'sync-compact': () => syncCompact(),
   'sync-unfreeze': () => syncUnfreeze(),
 };
 
-// Actions that change the shared list. In synced mode they need reception (and open Google sign-in
-// from the tap if needed); the bulk ones below are local-only and disabled while synced.
+// Actions that change the shared list. In synced mode they need reception and a working token;
+// the bulk ones below are local-only and disabled while synced.
 const MUTATING = new Set(['inc', 'dec', 'qty-input', 'day-pass', 'fixed-missing', 'fixed-have', 'pack-toggle', 'pack-reset',
   'f-save', 'f-delete', 'f-newcat-ok', 'cat-pin', 'cat-rename', 'cat-del', 'starter', 'reset-qty', 'wipe', 'import']);
 const LOCAL_ONLY = new Set(['starter', 'reset-qty', 'wipe', 'import']);
@@ -1236,7 +1231,7 @@ function bindEvents() {
   document.addEventListener('submit', e => {
     if (e.target.dataset.form === 'sync-cfg') {
       e.preventDefault();
-      if (syncSaveCreds($('#syncClientId').value, $('#syncApiKey').value)) renderSettings();
+      syncSaveCreds($('#syncRepo').value, $('#syncToken').value);
       return;
     }
     if (e.target.dataset.form !== 'add-cat') return;
@@ -1444,7 +1439,7 @@ applyLang();
 bindEvents();
 setView(S.view);
 renderSyncBar();
-syncAfterRedirect();
+syncAfterInit();
 if (restoredFromHash) toast(t('imported', S.items.length));
 
 if ('serviceWorker' in navigator && location.protocol === 'https:') {

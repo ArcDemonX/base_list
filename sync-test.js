@@ -43,7 +43,7 @@ async function readTestCount() {
 async function syncTestCreate() {
   if (TEST.busy) return;
   if (!navigator.onLine) { toast(t('sync_offline_ro')); return; }
-  try { await requestToken(); } catch (e) { noticeDialog(t('sync_auth_fail'), authErrorText(e)); return; }
+  try { await requestToken('test-create'); } catch (e) { noticeDialog(t('sync_auth_fail'), authErrorText(e)); return; }
   const ok = await confirmDialog(t('st_create_c'), t('st_create_s'), t('st_create_btn'));
   if (!ok) return;
   const before = realSnapshot();
@@ -70,7 +70,7 @@ async function syncTestCreate() {
 async function syncTestBump() {
   if (TEST.busy || !TEST.sheetId) return;
   if (!navigator.onLine) { toast(t('sync_offline_ro')); return; }
-  try { await requestToken(); } catch (e) { noticeDialog(t('sync_auth_fail'), authErrorText(e)); return; }
+  try { await requestToken('test-bump'); } catch (e) { noticeDialog(t('sync_auth_fail'), authErrorText(e)); return; }
   const before = realSnapshot();
   TEST.busy = true; setTest('busy', t('st_working'));
   try {

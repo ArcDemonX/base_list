@@ -30,7 +30,8 @@ The app never uses a client secret and never stores your sign-in token.
 - **Authorized JavaScript origins:** `https://arcdemonx.github.io`
   - Exactly this: `https`, no path, no trailing slash. The origin is the site's address without `/base_list/`.
   - Optional, for testing on your computer: `http://localhost:8000`
-- **Authorized redirect URIs:** leave empty (the app uses a popup, not redirects).
+- **Authorized redirect URIs:** leave empty if you sign in with the normal pop-up.
+  **IronFox:** add exactly `https://arcdemonx.github.io/base_list/` (with the trailing slash). See 6½, step 0.
 - Create, then copy the **Client ID** (`1234567890-xxxx.apps.googleusercontent.com`).
   Ignore the client secret. The app doesn't use it; don't paste it anywhere.
 
@@ -49,6 +50,26 @@ The app never uses a client secret and never stores your sign-in token.
 4. Google will warn that the app "hasn't been verified". That's expected for your own app in Testing mode → *Continue*.
 
 ## 6½. Privacy browsers (IronFox, Brave, Firefox with uBlock Origin)
+### 0. IronFox: use Redirect sign-in (the fix for a blank/black Google window)
+In IronFox, Google's sign-in **window** can go blank after you approve, even with uBlock allowed: the browser
+doesn't pass the sign-in from that window back to the app. Redirect sign-in skips that window entirely.
+
+1. Google Cloud → **APIs & Services → Credentials** → your OAuth client → **Authorized redirect URIs → Add URI**:
+   `https://arcdemonx.github.io/base_list/` (exactly, with the trailing slash) → **Save**. Changes can take a few minutes to apply.
+2. In the app: **Settings → Google Sheets sync → Sign-in method → Redirect (IronFox)**. The card shows the exact address it expects. It must match step 1 character for character.
+3. Tap **Sync** (or any Google button). The app's own tab goes to Google and then returns to the app, and the action you tapped continues.
+
+What's different, and why it's still safe:
+- The token comes back in the address after `#` for a moment. That part of an address is never sent to any server, including GitHub.
+  The app removes it from the address before anything else runs and keeps the token in memory only. It is not saved to storage, backups or the sheet.
+- Each sign-in carries a one-time random code. The app accepts the token only if it answers a sign-in that this tab started in the last 10 minutes,
+  so a link with someone else's token in it is ignored.
+- The token only reaches files this app created or you picked (`drive.file`) and expires after about an hour.
+  IronFox's own history may keep that address until then. If you share your phone's history, clear it, or just let the token expire.
+- Signing in leaves the page. If edits are still waiting to save (⏳), the app asks first. Once the hour is up, new edits are refused with "tap Sync first"; they never look saved when they weren't.
+
+Redirect sign-in also doesn't need Google's sign-in script, so the "⛔ blocking Google sign-in" warning below no longer applies. The rest of this section is for the normal pop-up sign-in.
+
 These browsers often block Google's sign-in script. When that happens, the app's Settings card shows
 "⛔ Your browser is blocking Google sign-in". Fix it for this site only:
 
@@ -89,7 +110,9 @@ Don't share the sheet by link, and don't publish it to the web.
 ## Troubleshooting
 - "Your browser is blocking Google sign-in": see the privacy-browser section above.
 - "Google refused: make sure your Gmail is on the Test users list": add it under the consent screen's Audience page.
-- `origin_mismatch` / `redirect_uri_mismatch` on sign-in: the Authorized JavaScript origin isn't exactly `https://arcdemonx.github.io`.
+- `origin_mismatch` on sign-in: the Authorized JavaScript origin isn't exactly `https://arcdemonx.github.io`.
+- `redirect_uri_mismatch` (Redirect sign-in): the Authorized redirect URI isn't exactly `https://arcdemonx.github.io/base_list/`. Copy it from the Settings card. Saving in Cloud can take a few minutes to apply.
+- Google's window goes blank/black after approving (IronFox): switch to Redirect sign-in (6½, step 0).
 - `access_denied`: your Gmail isn't on the Test users list.
 - Picker opens but the sheet won't load (403/404): the API key restrictions or the Drive API. The app uses the number before the `-` in the Client ID as the Picker's App ID; that should be your project number (shown in the Cloud console's project info).
 - "The Ops tab was edited or sorted by hand": someone changed old rows. Use Version history (File → Version history) to restore the tab, then only append.

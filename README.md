@@ -21,7 +21,7 @@ A mobile-first Hebrew/English app for tracking your gear at base: what's there, 
 - Dark, light and auto themes; full Hebrew and English
 - Export/import JSON with a backup reminder; copy the whole list as text
 - Installable PWA that works offline (add to home screen)
-- **Optional Google Sheets sync:** one private sheet becomes the source of truth, so an assistant (e.g. Instinct) can edit the same list. Every change, from the app or the assistant, is a row appended to an `Ops` tab, and conflicting edits are shown instead of overwritten. When the log grows, **Compact log** (Settings) replaces it with a verified checkpoint and keeps the old one as a read-only archive tab. Setup: [SHEETS_SETUP.md](SHEETS_SETUP.md). Format for other writers: [INSTINCT.md](INSTINCT.md).
+- **Optional Google Sheets sync:** one private sheet becomes the source of truth, so an assistant (e.g. Instinct) can edit the same list. Every change, from the app or the assistant, is a row appended to an `Ops` tab, and conflicting edits are shown instead of overwritten. When the log grows, **Compact log** (Settings) replaces it with a verified checkpoint and keeps the old one as a read-only archive tab. Setup: [SHEETS_SETUP.md](SHEETS_SETUP.md) (IronFox: use **Sign-in method → Redirect**).  Format for other writers: [INSTINCT.md](INSTINCT.md).
 
 ## Usage
 Open `index.html` in any browser. No install needed.

@@ -1174,6 +1174,7 @@ const ACTIONS = {
   'sync-gis-retry': () => loadGis().catch(() => {}),
   'sync-compact': () => syncCompact(false),
   'sync-test-create': () => syncTestCreate(),
+  'sync-auth-mode': el => syncSetAuthMode(el.dataset.v),
   'sync-test-bump': () => syncTestBump(),
   'sync-compact-resume': () => syncCompact(true),
   'sync-unfreeze': () => syncUnfreeze(),
@@ -1443,6 +1444,7 @@ applyLang();
 bindEvents();
 setView(S.view);
 renderSyncBar();
+syncAfterRedirect();
 if (restoredFromHash) toast(t('imported', S.items.length));
 
 if ('serviceWorker' in navigator && location.protocol === 'https:') {

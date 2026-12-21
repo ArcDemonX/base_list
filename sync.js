@@ -32,6 +32,53 @@ const SYNC = {
   compacting: false,       // this device is running "compact log"
 };
 
+// ── redirect sign-in (for browsers where Google's popup can't hand the sign-in back, e.g. IronFox) ──
+// Opt-in (Settings → Sign-in method). The app's own tab goes to Google and comes back to this page with
+// the token in the address after "#". That part is never sent to any server; it is read and removed from
+// the address immediately, before anything else runs, and the token is then kept in memory only.
+const REDIRECT_KEY = 'base-inv-oauth-redirect';   // sessionStorage: one-time state + what to do after returning
+const redirectUri = () => location.origin + location.pathname.replace(/index\.html$/, '');
+
+(function takeRedirectReply() {
+  const h = location.hash || '';
+  if (!/[#&](access_token|error)=/.test(h)) return;
+  const p = new URLSearchParams(h.slice(1));
+  history.replaceState(null, '', location.pathname + location.search);
+  let saved = null;
+  try { saved = JSON.parse(sessionStorage.getItem(REDIRECT_KEY) || 'null'); sessionStorage.removeItem(REDIRECT_KEY); } catch {}
+  // the reply must answer the request this tab made in the last 10 minutes
+  if (!saved || !p.get('state') || p.get('state') !== saved.state || Date.now() - saved.at > 600000) { SYNC.redirect = { error: 'redirect_state' }; return; }
+  if (p.get('error')) { SYNC.redirect = { error: p.get('error'), intent: saved.intent }; return; }
+  if (!(p.get('scope') || '').split(' ').includes(SYNC_SCOPE)) { SYNC.redirect = { error: 'scope', intent: saved.intent }; return; }
+  SYNC.token = p.get('access_token') || '';
+  SYNC.tokenExp = Date.now() + (Number(p.get('expires_in')) || 3600) * 1000 - 60000;
+  SYNC.redirect = { intent: saved.intent };
+})();
+
+function startRedirect(intent) {
+  const b = new Uint8Array(16);
+  crypto.getRandomValues(b);
+  const state = [...b].map(x => x.toString(16).padStart(2, '0')).join('');
+  try { sessionStorage.setItem(REDIRECT_KEY, JSON.stringify({ state, intent, at: Date.now() })); } catch {}
+  const q = new URLSearchParams({ client_id: SYNC.cfg.clientId, redirect_uri: redirectUri(), response_type: 'token',
+    scope: SYNC_SCOPE, state, include_granted_scopes: 'false' });
+  location.assign('https://accounts.google.com/o/oauth2/v2/auth?' + q);
+}
+
+// After coming back from Google: carry on with what the tap was for
+function syncAfterRedirect() {
+  const r = SYNC.redirect;
+  if (!r) return;
+  SYNC.redirect = null;
+  if (r.error) { noticeDialog(t('sync_auth_fail'), authErrorText(new Error(r.error))); return; }
+  const next = {
+    create: () => syncCreate(), pick: () => syncPick(), compact: () => syncCompact(false), 'compact-resume': () => syncCompact(true),
+    unfreeze: () => syncUnfreeze(), 'test-create': () => syncTestCreate(), 'test-bump': () => syncTestBump(),
+  }[r.intent];
+  if (SYNC.on) syncRefresh(true);
+  if (next) next();
+}
+
 // ── config + cache ──
 function syncLoadCfg() {
   SYNC.cfg = { ...SYNC.cfg, ...readJSON(SK.cfg, {}) };
@@ -48,7 +95,7 @@ function syncWriteCache() {
 
 function syncInit() {
   syncLoadCfg();
-  if (SYNC.cfg.clientId) loadGis().catch(() => {});
+  if (SYNC.cfg.clientId && SYNC.cfg.authMode !== 'redirect') loadGis().catch(() => {});   // redirect sign-in doesn't use Google's script
   if (!SYNC.on) return;
   const cache = readJSON(SK.cache, null);
   if (cache && cache.sheetId === SYNC.cfg.sheetId && cache.view) {
@@ -187,6 +234,7 @@ function authErrorText(e) {
   if (m === 'popup_failed_to_open') return t('sync_popup_blocked');
   if (m === 'popup_closed') return t('sync_auth_cancel');
   if (m === 'popup_stuck') return t('sync_popup_stuck');
+  if (m === 'redirect_state') return t('sync_redirect_state');
   if (m === 'access_denied') return t('sync_access_denied');
   if (m === 'no-client') return t('sync_cfg_bad');
   return t('sync_auth_fail') + (m && m !== 'auth' ? ` (${m})` : '');
@@ -199,8 +247,18 @@ function settleToken(err) {
 }
 
 // Must run inside a tap/keypress handler: browsers only allow the Google popup from a user gesture.
-function requestToken() {
+// intent: what to continue with if this sign-in goes through a redirect (see syncAfterRedirect)
+function requestToken(intent) {
   if (tokenValid()) return Promise.resolve(SYNC.token);
+  if (SYNC.cfg.authMode === 'redirect') {
+    if (!SYNC.cfg.clientId) return Promise.reject(new Error('no-client'));
+    if (!intent) return Promise.reject(Object.assign(new Error('auth'), { auth: true }));
+    // leaving the page drops edits that haven't reached the sheet yet: never do that silently
+    const unsent = SYNC.pending.length || (SYNC.sending ? 1 : 0);
+    if (unsent && !confirm(t('sync_redirect_unsent', unsent))) return Promise.reject(new Error('cancelled'));
+    startRedirect(intent);
+    return new Promise(() => {});   // this page is leaving for Google
+  }
   const wait = new Promise((resolve, reject) => SYNC.tokenWaiters.push({ resolve, reject }));
   if (SYNC.tokenBusy) return wait;
   if (!SYNC.cfg.clientId) { settleToken(new Error('no-client')); return wait; }
@@ -237,7 +295,7 @@ function openGooglePopup() {
 
 function syncConnect() {
   if (!navigator.onLine) { setSyncStatus('offline'); toast(t('sync_offline_ro')); return; }
-  requestToken().then(() => syncRefresh(true), e => toast(authErrorText(e)));
+  requestToken('sync').then(() => syncRefresh(true), e => toast(authErrorText(e)));
 }
 
 // ── Sheets API ──
@@ -350,6 +408,7 @@ function syncPrepare() {
   if (!navigator.onLine || SYNC.status === 'offline') { toast(t('sync_offline_ro')); return false; }
   if (SYNC.compacting || (SYNC.state && SYNC.state.frozen)) { toast(t('cp_paused')); return false; }
   if (SYNC.status === 'error') { toast(SYNC.error || t('sync_error')); return false; }
+  if (!tokenValid() && SYNC.cfg.authMode === 'redirect') { toast(t('sync_tap_sync')); return false; }
   if (!tokenValid() && !SYNC.tokenBusy) requestToken().catch(() => {});
   return true;
 }
@@ -569,7 +628,7 @@ function switchTo(id, title, rows, st) {
 }
 
 async function syncCreate() {
-  try { await requestToken(); } catch (e) { noticeDialog(t('sync_auth_fail'), authErrorText(e)); return; }
+  try { await requestToken('create'); } catch (e) { noticeDialog(t('sync_auth_fail'), authErrorText(e)); return; }
   const ok = await confirmDialog(t('sync_create_c'), t('sync_create_s', S.items.length), t('sync_create_btn'));
   if (!ok) return;
   exportData();
@@ -606,7 +665,7 @@ async function showPicker() {
 }
 
 async function syncPick() {
-  try { await requestToken(); } catch (e) { noticeDialog(t('sync_auth_fail'), authErrorText(e)); return; }
+  try { await requestToken('pick'); } catch (e) { noticeDialog(t('sync_auth_fail'), authErrorText(e)); return; }
   let doc;
   try { doc = await showPicker(); } catch { noticeDialog(t('sync_error'), t('sync_picker_fail')); return; }
   if (!doc) return;
@@ -706,7 +765,7 @@ const batch = (id, requests) => api(`/${encodeURIComponent(id)}:batchUpdate`, { 
 async function syncCompact(resume) {
   if (SYNC.compacting) return;
   if (!navigator.onLine) { toast(t('sync_offline_ro')); return; }
-  try { await requestToken(); } catch (e) { noticeDialog(t('sync_auth_fail'), authErrorText(e)); return; }
+  try { await requestToken(resume ? 'compact-resume' : 'compact'); } catch (e) { noticeDialog(t('sync_auth_fail'), authErrorText(e)); return; }
   if (!resume) {
     const ok = await confirmDialog(t('cp_c'), t('cp_s', SYNC.rows.length), t('cp_btn'));
     if (!ok) return;
@@ -780,7 +839,7 @@ async function syncCompact(resume) {
 
 // Lift a pause left behind by an interrupted compaction (e.g. the phone lost reception mid-way)
 async function syncUnfreeze() {
-  try { await requestToken(); } catch (e) { toast(authErrorText(e)); return; }
+  try { await requestToken('unfreeze'); } catch (e) { toast(authErrorText(e)); return; }
   const ok = await confirmDialog(t('cp_cancel_c'), t('cp_cancel_s'), t('cp_cancel'));
   if (!ok) return;
   try { await appendOps(SYNC.cfg.sheetId, [newOp('log.unfreeze', '', {})]); }
@@ -789,7 +848,19 @@ async function syncUnfreeze() {
 }
 
 // ── settings card ──
+function authModeHTML() {
+  const mode = SYNC.cfg.authMode === 'redirect' ? 'redirect' : 'popup';
+  return `<div class="set-row auth-mode"><span>${t('sync_am')}</span>${segHTML('sync-auth-mode', mode, [['popup', t('sync_am_popup')], ['redirect', t('sync_am_redirect')]])}</div>
+    ${mode === 'redirect' ? `<p class="hint">${t('sync_am_redirect_d')}<br><code dir="ltr">${esc(redirectUri())}</code></p>` : ''}`;
+}
+function syncSetAuthMode(mode) {
+  SYNC.cfg.authMode = mode === 'redirect' ? 'redirect' : 'popup';
+  syncSaveCfg();
+  renderSettings();
+}
+
 function gisStatusHTML() {
+  if (SYNC.cfg.authMode === 'redirect') return '';
   const st = gisReady() ? 'ready' : gisState;
   const label = { ready: '✅ ' + t('sync_gis_ready'), loading: '⏳ ' + t('sync_gis_loading'), blocked: '⛔ ' + t('sync_gis_blocked'), idle: '⏳ ' + t('sync_gis_loading') }[st];
   return `<p class="gis-status gis-${st}">${label}${st === 'blocked' ? ` <button class="link" data-action="sync-gis-retry">${t('sync_retry')}</button>` : ''}</p>`;
@@ -800,7 +871,7 @@ function syncSettingsHTML() {
     return `<div class="card">
       <h3 class="card-title">☁️ ${t('sync_title')}</h3>
       <p class="hint">${t('sync_desc')}</p>
-      ${SYNC.cfg.clientId ? gisStatusHTML() : ''}
+      ${SYNC.cfg.clientId ? gisStatusHTML() + authModeHTML() : ''}
       <form class="sync-form" data-form="sync-cfg">
         <label class="field"><span class="field-label">OAuth Client ID</span>
           <input class="input" id="syncClientId" autocomplete="off" spellcheck="false" dir="ltr" value="${esc(SYNC.cfg.clientId)}" placeholder="1234…apps.googleusercontent.com"></label>
@@ -821,7 +892,7 @@ function syncSettingsHTML() {
     <h3 class="card-title">☁️ ${t('sync_title')}</h3>
     <div class="sync-sheet"><a href="${url}" target="_blank" rel="noopener">📄 ${esc(SYNC.cfg.sheetName || t('sync_open_sheet'))}</a></div>
     <p class="hint">${SYNC.syncedAt ? t('sync_last', fmtTime(SYNC.syncedAt)) : t('sync_never')}</p>
-    ${gisStatusHTML()}
+    ${gisStatusHTML()}${authModeHTML()}
     <div class="btn-grid">
       <button class="btn btn-soft" data-action="sync-connect">🔄 ${t('sync_now')}</button>
       <button class="btn btn-danger-ghost" data-action="sync-off">⏏ ${t('sync_off')}</button>
@@ -865,7 +936,12 @@ const SYNC_STRINGS = {
     sync_gis_slow: 'ההתחברות ל-Google נטענת לאט. בדוק קליטה ולחץ שוב.',
     sync_popup_blocked: 'הדפדפן חסם את חלון ההתחברות של Google. אפשר חלונות קופצים לאתר הזה ולחץ שוב.',
     sync_auth_cancel: 'ההתחברות בוטלה',
-    sync_popup_stuck: 'חלון Google נשאר ריק? חוסם הפרסומות חוסם אותו. בחלון של Google: תפריט ⋮ ← תוספות ← uBlock Origin ← כבה את כפתור ההפעלה ל-accounts.google.com, ואז נסה שוב.',
+    sync_popup_stuck: 'חלון Google נשאר ריק? הדפדפן לא מעביר את ההתחברות חזרה לאפליקציה. בהגדרות ← סנכרון ← שיטת התחברות, בחר "הפניה (IronFox)" ונסה שוב.',
+    sync_redirect_state: 'התשובה מ-Google לא תאמה לבקשה מהמכשיר הזה, אז לא נעשה בה שימוש. לחץ סנכרן שוב.',
+    sync_redirect_unsent: n => `${n} שינויים עדיין לא נשמרו בגיליון ויאבדו במעבר ל-Google. להמשיך?`,
+    sync_tap_sync: 'קודם לחץ "סנכרן" בפס העליון כדי להתחבר ל-Google',
+    sync_am: 'שיטת התחברות', sync_am_popup: 'חלון קופץ', sync_am_redirect: 'הפניה (IronFox)',
+    sync_am_redirect_d: 'הלשונית עוברת ל-Google וחוזרת. האסימון מופיע לרגע בכתובת אחרי # (לא נשלח לשום שרת ונמחק מיד). צריך להוסיף ב-Google Cloud תחת Authorized redirect URIs בדיוק את הכתובת:',
     sync_access_denied: 'Google סירב: ודא שה-Gmail שלך ברשימת Test users.',
     sync_auth_fail: 'ההתחברות ל-Google בוטלה או נכשלה',
     sync_not_saved_auth: 'לא נשמר — צריך להתחבר ל-Google',
@@ -945,7 +1021,12 @@ const SYNC_STRINGS = {
     sync_gis_slow: 'Google sign-in is slow to load. Check reception and tap again.',
     sync_popup_blocked: "The browser blocked Google's sign-in window. Allow pop-ups for this site and tap again.",
     sync_auth_cancel: 'Sign-in was cancelled',
-    sync_popup_stuck: "Did Google's window stay blank? Your ad blocker is blocking it. In that Google window: menu ⋮ → Extensions → uBlock Origin → turn the power button off for accounts.google.com, then try again.",
+    sync_popup_stuck: "Did Google's window stay blank? Your browser isn't passing the sign-in back to the app. Go to Settings → Google Sheets sync → Sign-in method, choose \"Redirect (IronFox)\" and try again.",
+    sync_redirect_state: "Google's reply didn't match a sign-in started on this device, so it wasn't used. Tap Sync again.",
+    sync_redirect_unsent: n => `${n} change(s) haven't reached the sheet yet and will be lost when this page goes to Google. Continue?`,
+    sync_tap_sync: 'First tap "Sync" in the top bar to sign in to Google',
+    sync_am: 'Sign-in method', sync_am_popup: 'Pop-up', sync_am_redirect: 'Redirect (IronFox)',
+    sync_am_redirect_d: 'This tab goes to Google and comes back. The token briefly appears in the address after # (never sent to any server, removed immediately). In Google Cloud, add exactly this under Authorized redirect URIs:',
     sync_access_denied: 'Google refused: make sure your Gmail is on the Test users list.',
     sync_auth_fail: 'Google sign-in was cancelled or failed',
     sync_not_saved_auth: 'Not saved — sign in to Google first',

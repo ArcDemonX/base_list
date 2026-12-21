@@ -2,7 +2,7 @@
 // falls back to the cached copy when offline (or when the network is very slow).
 // It caches only this site's own files. Google sign-in and Sheets API requests are cross-origin,
 // so they are never intercepted or cached here (no list data or tokens ever land in this cache).
-const CACHE = 'base-list-v18';
+const CACHE = 'base-list-v19';
 const ASSETS = ['./', './index.html', './style.css', './ops.js', './sync.js', './sync-test.js', './app.js', './manifest.webmanifest', './icon.svg', './icon-192.png'];
 
 self.addEventListener('install', e => {

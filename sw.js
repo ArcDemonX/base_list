@@ -1,9 +1,9 @@
 // Network-first service worker: always serves the latest version when online,
 // falls back to the cached copy when offline (or when the network is very slow).
-// It caches only this site's own files. Google sign-in and Sheets API requests are cross-origin,
+// It caches only this site's own files. GitHub API requests are cross-origin and carry a token,
 // so they are never intercepted or cached here (no list data or tokens ever land in this cache).
-const CACHE = 'base-list-v19';
-const ASSETS = ['./', './index.html', './style.css', './ops.js', './sync.js', './sync-test.js', './app.js', './manifest.webmanifest', './icon.svg', './icon-192.png'];
+const CACHE = 'base-list-v20';
+const ASSETS = ['./', './index.html', './style.css', './ops.js', './sync.js', './fonts/heebo-hebrew-wght-normal.woff2', './fonts/heebo-latin-wght-normal.woff2', './app.js', './manifest.webmanifest', './icon.svg', './icon-192.png'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)));
@@ -21,7 +21,7 @@ self.addEventListener('activate', e => {
 self.addEventListener('fetch', e => {
   const req = e.request;
   const url = new URL(req.url);
-  if (req.method !== 'GET' || url.origin !== location.origin) return;   // Google APIs: straight to network
+  if (req.method !== 'GET' || url.origin !== location.origin) return;   // GitHub API: straight to network
   if (req.headers.has('Authorization')) return;
   e.respondWith((async () => {
     const cached = await caches.match(req, { ignoreSearch: true });

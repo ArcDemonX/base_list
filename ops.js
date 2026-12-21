@@ -1,7 +1,7 @@
 'use strict';
-// Operation log for Google Sheets sync: the "Ops" tab.
-// Every change, from the app or from an assistant, is one appended row. Current state is the
-// replay of all rows in sheet order. No DOM and no network here, so Node tests can load it too.
+// Operation log for sync: ops.jsonl in a private GitHub repository.
+// Every change, from the app or from an assistant, is one appended line ("row"). Current state is the
+// replay of all rows in file order. No DOM and no network here, so Node tests can load it too.
 // The row format and the rules below are documented for other writers in INSTINCT.md.
 (function (root, factory) {
   const api = factory();
@@ -398,7 +398,8 @@ function applyAction(st, op) {
 }
 
 function issue(st, op, r) {
-  st.issues.push({ row: op.row, opId: op.opId, ts: op.ts, source: op.source, action: op.action, key: op.key,
+  // keep the conflict's specifics (now, expected, field, name) so the app can describe it later
+  st.issues.push({ ...r, row: op.row, opId: op.opId, ts: op.ts, source: op.source, action: op.action, key: op.key,
     status: r.status, code: r.code || (r.warn && r.warn.code), detail: r.detail || (r.warn && r.warn.detail), warn: r.warn || null });
   return null;
 }
@@ -439,7 +440,7 @@ function step(st, cells, row) {
   return exec(st, { ...base, payload }, sig);
 }
 
-// rows: data rows of the Ops tab in sheet order, starting at sheet row 2 (row 1 is the header)
+// rows: the change lines of ops.jsonl in file order, starting at line 2 (line 1 is the header)
 function replay(rows) {
   const st = emptyState();
   (rows || []).forEach((cells, i) => step(st, cells, i + 2));
